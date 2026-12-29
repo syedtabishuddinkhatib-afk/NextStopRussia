@@ -1,0 +1,113 @@
+# ==============================================================================
+# Portable Low-RAM Production Stack: Next.js + PostgreSQL 16 + Caddy
+# Right-sized for 1 GiB RAM VMs (e.g., AWS t3.micro) WITH 2 GB swap safety cushion.
+# Total container memory caps: 192 + 420 + 64 = 676 MiB (~348 MiB left for OS + Docker)
+# IMPORTANT: Image is built OFF-SERVER (Windows/CI) and loaded via `docker load`.
+# Zero compiling happens on the 1 GiB EC2 instance!
+# ==============================================================================
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-corporate_cms}
+      POSTGRES_USER: ${POSTGRES_USER:-cms_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    command:
+      - "postgres"
+      - "-c"
+      - "shared_buffers=48MB"
+      - "-c"
+      - "work_mem=2MB"
+      - "-c"
+      - "maintenance_work_mem=16MB"
+      - "-c"
+      - "effective_cache_size=128MB"
+      - "-c"
+      - "max_connections=25"
+      - "-c"
+      - "max_wal_size=256MB"
+      - "-c"
+      - "checkpoint_completion_target=0.9"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cms_user} -d ${POSTGRES_DB:-corporate_cms}"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+    mem_limit: 192m
+    logging: *default-logging
+    networks:
+      - internal
+
+  app:
+    image: ${APP_IMAGE:-nextstoprussia-app:latest}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cms_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-corporate_cms}?schema=public
+      NODE_ENV: production
+      UPLOAD_DIR: /app/storage/uploads
+      MAX_UPLOADS_STORAGE_MB: ${MAX_UPLOADS_STORAGE_MB:-3072}
+      MAX_ATTACHMENTS_STORAGE_MB: ${MAX_ATTACHMENTS_STORAGE_MB:-1024}
+      NODE_OPTIONS: "--max-old-space-size=320"
+    volumes:
+      - uploads:/app/storage/uploads
+      - attachments:/app/storage/attachments
+    expose:
+      - "3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/robots.txt >/dev/null 2>&1 || exit 1"]
+      interval: 25s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+    mem_limit: 420m
+    logging: *default-logging
+    networks:
+      - internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_DOMAIN: ${SITE_DOMAIN:-:80}
+      ACME_EMAIL: ${ACME_EMAIL:-admin@example.com}
+      GOMEMLIMIT: "48MiB"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 64m
+    logging: *default-logging
+    networks:
+      - internal
+
+volumes:
+  pgdata:
+  uploads:
+  attachments:
+  caddy_data:
+  caddy_config:
+
+networks:
+  internal:
+    driver: bridge

@@ -30,8 +30,21 @@ yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
+# env files (keep templates only)
 .env*
+!.env.example
+!.env.production.example
+
+# database, local uploads, backups & build archives
+*.db
+*.db-journal
+storage/
+backups*/
+deploy/artifacts/
+*.tar
+*.tar.gz
+*.gcm
+*.enc
 
 # vercel
 .vercel

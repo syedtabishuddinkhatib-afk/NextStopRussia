@@ -1,0 +1,22 @@
+# Automatic HTTPS via Let's Encrypt when SITE_DOMAIN is a real domain (e.g., example.com).
+# For temporary IP/HTTP testing before DNS is pointed, set SITE_DOMAIN=:80 in .env.
+{
+	email {$ACME_EMAIL}
+}
+
+{$SITE_DOMAIN} {
+	encode zstd gzip
+
+	request_body {
+		max_size 12MB
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy app:3000
+}

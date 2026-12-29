@@ -1,0 +1,205 @@
+import { LanguageCode, SUPPORTED_LANGUAGES } from "./constants";
+
+export const LANG_COOKIE = "site_lang";
+
+export function isSupportedLang(value: string | null | undefined): value is LanguageCode {
+  return SUPPORTED_LANGUAGES.some((l) => l.code === value);
+}
+
+export const UI_LABELS: Record<LanguageCode, Record<string, string>> = {
+  en: {
+    getInTouch: "Get in Touch",
+    exploreServices: "Explore Our Services",
+    contactTeam: "Contact Our Team",
+    learnMore: "Learn More",
+    readMore: "Read More",
+    viewAll: "View All",
+    viewDetails: "View Details",
+    viewProductProfile: "View Product Profile",
+    submitEnquiry: "Submit Enquiry",
+    requestQuote: "Request a Quote",
+    customiseTrip: "Customise Your Russia Trip",
+    search: "Search",
+    allCategories: "All Categories",
+    previous: "Previous",
+    next: "Next",
+    noResults: "No matching items found.",
+    businessVerticals: "Our Business Verticals",
+    quickLinks: "Quick Links",
+    legal: "Legal & Policies",
+    contact: "Contact Information",
+    overviewSuffix: "Overview",
+    programmes: "programmes",
+    programme: "programme",
+    featured: "Featured",
+    email: "Email",
+    phone: "Phone",
+    india: "India",
+    russia: "Russia",
+    indiaOffice: "India Office",
+    russiaOffice: "Russia Office",
+    businessHours: "Business Hours",
+    allRightsReserved: "All rights reserved.",
+    footerDisclaimer:
+      "Website demonstration content can be edited or removed directly from the Admin Panel. Information published on product, education, and workforce pages is for informational and enquiry purposes only.",
+    languageNotice:
+      "Showing approved translations. English is displayed for any technical, medical, product, or legal text awaiting approved translation.",
+    gw_edu_t: "Education Enquiry",
+    gw_edu_d: "Universities, courses, admissions & student visa guidance.",
+    gw_trv_t: "Travel & Custom Tour",
+    gw_trv_d: "Moscow, Saint Petersburg, and bespoke Russia itineraries.",
+    gw_wrk_t: "Manpower Requirements",
+    gw_wrk_d: "Employer staffing requests and Indian worker registrations.",
+    gw_phm_t: "Pharmaceutical Partnerships",
+    gw_phm_d: "Market entry consultancy and pharma portfolio trade queries.",
+    gw_ayu_t: "Herbals(Ayurvedic) Supply",
+    gw_ayu_d: "Sourcing and distribution enquiries for Indian Herbals(Ayurvedic) lines.",
+    gw_vet_t: "Veterinary Medicine Trade",
+    gw_vet_d: "Dedicated enquiries for veterinary medicine distribution.",
+    dom_pharma: "Pharmaceutical Products",
+    dom_ayurvedic: "Herbals(Ayurvedic)",
+    dom_veterinary: "Veterinary Medicines",
+  },
+  ru: {
+    getInTouch: "Связаться с нами",
+    exploreServices: "Наши направления",
+    contactTeam: "Написать команде",
+    learnMore: "Подробнее",
+    readMore: "Читать далее",
+    viewAll: "Смотреть все",
+    viewDetails: "Смотреть детали",
+    viewProductProfile: "Открыть карточку продукта",
+    submitEnquiry: "Отправить запрос",
+    requestQuote: "Запросить расчёт",
+    customiseTrip: "Индивидуальный тур в Россию",
+    search: "Поиск",
+    allCategories: "Все категории",
+    previous: "Назад",
+    next: "Далее",
+    noResults: "Ничего не найдено.",
+    businessVerticals: "Направления деятельности",
+    quickLinks: "Разделы",
+    legal: "Правовая информация",
+    contact: "Контакты",
+    overviewSuffix: "Обзор",
+    programmes: "программ",
+    programme: "программа",
+    featured: "Рекомендуемое",
+    email: "Эл. почта",
+    phone: "Телефон",
+    india: "Индия",
+    russia: "Россия",
+    indiaOffice: "Офис в Индии",
+    russiaOffice: "Офис в России",
+    businessHours: "Часы работы",
+    allRightsReserved: "Все права защищены.",
+    footerDisclaimer:
+      "Демонстрационное содержание сайта можно редактировать или удалить напрямую в панели администратора. Информация на страницах продукции, образования и персонала носит исключительно информационный характер.",
+    languageNotice:
+      "Отображаются утверждённые переводы. Для технических, медицинских, товарных или юридических текстов, ожидающих перевода, показывается английская версия.",
+    gw_edu_t: "Запрос по обучению",
+    gw_edu_d: "Университеты, программы, поступление и визовое сопровождение.",
+    gw_trv_t: "Туры и индивидуальные маршруты",
+    gw_trv_d: "Москва, Санкт-Петербург и персональные туры по России.",
+    gw_wrk_t: "Подбор персонала",
+    gw_wrk_d: "Запросы работодателей и регистрация специалистов из Индии.",
+    gw_phm_t: "Фармацевтическое партнёрство",
+    gw_phm_d: "Консалтинг по выходу на рынок и торговые запросы по портфелю.",
+    gw_ayu_t: "Травяная продукция (Аюрведа)",
+    gw_ayu_d: "Запросы на поставку и дистрибуцию индийской травяной продукции (Аюрведа).",
+    gw_vet_t: "Ветеринарные препараты",
+    gw_vet_d: "Отдельный канал запросов по дистрибуции ветпрепаратов.",
+    dom_pharma: "Фармацевтическая продукция",
+    dom_ayurvedic: "Травяная продукция (Аюрведа)",
+    dom_veterinary: "Ветеринарные препараты",
+  },
+  hi: {
+    getInTouch: "संपर्क करें",
+    exploreServices: "हमारी सेवाएँ देखें",
+    contactTeam: "हमारी टीम से संपर्क करें",
+    learnMore: "अधिक जानें",
+    readMore: "और पढ़ें",
+    viewAll: "सभी देखें",
+    viewDetails: "विवरण देखें",
+    viewProductProfile: "उत्पाद विवरण देखें",
+    submitEnquiry: "पूछताछ भेजें",
+    requestQuote: "कोटेशन का अनुरोध करें",
+    customiseTrip: "अपनी रूस यात्रा कस्टमाइज़ करें",
+    search: "खोजें",
+    allCategories: "सभी श्रेणियाँ",
+    previous: "पिछला",
+    next: "अगला",
+    noResults: "कोई परिणाम नहीं मिला।",
+    businessVerticals: "हमारे व्यावसायिक क्षेत्र",
+    quickLinks: "त्वरित लिंक",
+    legal: "नीतियाँ एवं शर्तें",
+    contact: "संपर्क विवरण",
+    overviewSuffix: "सारांश",
+    programmes: "पाठ्यक्रम",
+    programme: "पाठ्यक्रम",
+    featured: "प्रमुख",
+    email: "ईमेल",
+    phone: "फ़ोन",
+    india: "भारत",
+    russia: "रूस",
+    indiaOffice: "भारत कार्यालय",
+    russiaOffice: "रूस कार्यालय",
+    businessHours: "कार्य समय",
+    allRightsReserved: "सर्वाधिकार सुरक्षित।",
+    footerDisclaimer:
+      "वेबसाइट की डेमो सामग्री को सीधे एडमिन पैनल से संपादित या हटाया जा सकता है। उत्पाद, शिक्षा और वर्कफ़ोर्स पृष्ठों पर प्रकाशित जानकारी केवल सूचनात्मक और पूछताछ के उद्देश्य से है।",
+    languageNotice:
+      "स्वीकृत अनुवाद दिखाए जा रहे हैं। जिन तकनीकी, चिकित्सा, उत्पाद या कानूनी विवरणों का अनुवाद अभी लंबित है, वे अंग्रेज़ी में प्रदर्शित होते हैं।",
+    gw_edu_t: "शिक्षा पूछताछ",
+    gw_edu_d: "विश्वविद्यालय, पाठ्यक्रम, प्रवेश एवं छात्र वीज़ा मार्गदर्शन।",
+    gw_trv_t: "यात्रा एवं कस्टम टूर",
+    gw_trv_d: "मॉस्को, सेंट पीटर्सबर्ग और कस्टमाइज़्ड रूस यात्रा कार्यक्रम।",
+    gw_wrk_t: "मैनपावर आवश्यकताएँ",
+    gw_wrk_d: "नियोक्ता भर्ती अनुरोध और भारतीय कामगार पंजीकरण।",
+    gw_phm_t: "फार्मास्युटिकल साझेदारी",
+    gw_phm_d: "मार्केट एंट्री कंसल्टेंसी और फार्मा पोर्टफोलियो व्यापार पूछताछ।",
+    gw_ayu_t: "हर्बल्स (आयुर्वेदिक) आपूर्ति",
+    gw_ayu_d: "भारतीय हर्बल्स (आयुर्वेदिक) उत्पादों की सोर्सिंग और वितरण पूछताछ।",
+    gw_vet_t: "पशु चिकित्सा दवा व्यापार",
+    gw_vet_d: "पशु चिकित्सा दवाओं के वितरण हेतु समर्पित पूछताछ।",
+    dom_pharma: "फार्मास्युटिकल उत्पाद",
+    dom_ayurvedic: "हर्बल्स (आयुर्वेदिक)",
+    dom_veterinary: "पशु चिकित्सा दवाएँ",
+  },
+};
+
+export function t(lang: LanguageCode, key: string): string {
+  return UI_LABELS[lang]?.[key] ?? UI_LABELS.en[key] ?? key;
+}
+
+/**
+ * Translates default setup placeholder strings without altering real user-configured contact/legal details.
+ */
+export function localizePlaceholder(value: string, lang: LanguageCode): string {
+  if (!value || lang === "en") return value;
+  const map: Record<LanguageCode, Array<[string, string]>> = {
+    en: [],
+    ru: [
+      ["[placeholder: configure-email@yourdomain.com]", "[Укажите эл. почту в настройках админ-панели]"],
+      ["[placeholder: configure office phone]", "[Укажите телефон офиса в настройках]"],
+      ["[placeholder: configure India office address in Admin Settings]", "[Укажите адрес офиса в Индии в настройках]"],
+      ["[placeholder: configure Russia office address in Admin Settings]", "[Укажите адрес офиса в России в настройках]"],
+      ["Monday – Friday, 09:30 – 18:30 (configurable in Admin Settings)", "Пн–Пт, 09:30 – 18:30 (настраивается в админ-панели)"],
+      ["[Replace with Registered Legal Entity Name]", "[Укажите юридическое название компании]"],
+    ],
+    hi: [
+      ["[placeholder: configure-email@yourdomain.com]", "[एडमिन सेटिंग्स में ईमेल कॉन्फ़िगर करें]"],
+      ["[placeholder: configure office phone]", "[एडमिन सेटिंग्स में कार्यालय फ़ोन कॉन्फ़िगर करें]"],
+      ["[placeholder: configure India office address in Admin Settings]", "[एडमिन सेटिंग्स में भारत कार्यालय का पता दर्ज करें]"],
+      ["[placeholder: configure Russia office address in Admin Settings]", "[एडमिन सेटिंग्स में रूस कार्यालय का पता दर्ज करें]"],
+      ["Monday – Friday, 09:30 – 18:30 (configurable in Admin Settings)", "सोमवार – शुक्रवार, 09:30 – 18:30 (एडमिन सेटिंग्स में बदलें)"],
+      ["[Replace with Registered Legal Entity Name]", "[पंजीकृत कानूनी संस्था का नाम दर्ज करें]"],
+    ],
+  };
+
+  let out = value;
+  for (const [enText, trText] of map[lang] ?? []) {
+    out = out.replaceAll(enText, trText);
+  }
+  return out;
+}
