@@ -37,6 +37,7 @@ RUN mkdir -p /app/runtime-root/prisma /app/runtime-root/storage/uploads /app/run
             /app/runtime-root/next.config.ts /app/runtime-root/tsconfig.json /app/runtime-root/tsconfig.tsbuildinfo \
             /app/runtime-root/prisma/*.db /app/runtime-root/prisma/*.db-journal /app/runtime-root/prisma/*.ts \
   && cp -a /app/prisma/schema.prisma /app/runtime-root/prisma/schema.prisma \
+  && cp -a /app/prisma/migrations-postgresql /app/runtime-root/prisma/migrations \
   && cp -a /app/dist-seed/. /app/runtime-root/prisma/ \
   && node -e ' \
        const fs = require("fs"), path = require("path"); \
@@ -92,5 +93,6 @@ RUN node -e "const s = require('sharp'); console.log('sharp ok, libvips:', s.ver
   && node -e "const { PrismaClient } = require('@prisma/client'); console.log('prisma client ok:', typeof PrismaClient);" \
   && node ./node_modules/prisma/build/index.js --version
 
-# Push schema (idempotent, uses bundled local CLI — zero network download) then exec standalone server
-CMD ["sh", "-c", "node ./node_modules/prisma/build/index.js db push --skip-generate && exec node server.js"]
+# Start standalone Next.js server directly — NO automatic schema mutations on container start.
+# Production migrations run via the controlled one-shot `migrate` service (`prisma migrate deploy`).
+CMD ["node", "server.js"]

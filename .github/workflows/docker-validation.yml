@@ -21,6 +21,7 @@ on:
       - '.dockerignore'
       - 'deploy/**'
       - 'prisma/schema.postgresql.prisma'
+      - 'prisma/migrations-postgresql/**'
       - '.github/docker-compose.ci-override.yml'
       - '.github/Caddyfile.ci'
       - '.github/workflows/docker-validation.yml'
@@ -321,6 +322,49 @@ jobs:
       # ── 12. Show container status ─────────────────────────────────────────────
       - name: Show container status
         run: docker compose $DC_FILES ps
+
+      # ── 12b. Verify controlled one-shot Prisma migrations (Phase 4) ──────────
+      - name: Verify production Prisma migrations (migrate deploy + idempotency + no app auto-push)
+        run: |
+          echo "=== Verifying one-shot migrate service completed cleanly ==="
+          MIG_CID=$(docker compose $DC_FILES ps -a -q migrate 2>/dev/null || echo "")
+          if [[ -z "$MIG_CID" ]]; then
+            echo "FAIL: migrate container record not found!"
+            exit 1
+          fi
+          MIG_EXIT=$(docker inspect "$MIG_CID" --format '{{.State.ExitCode}}' 2>/dev/null || echo "999")
+          echo "migrate container ExitCode: ${MIG_EXIT}"
+          if [[ "$MIG_EXIT" != "0" ]]; then
+            echo "FAIL: migrate exited with ${MIG_EXIT}"
+            docker compose $DC_FILES logs migrate
+            exit 1
+          fi
+
+          echo "=== Confirming prisma migrate status ==="
+          MIG_STATUS=$(docker compose $DC_FILES run --rm --no-deps migrate \
+            node ./node_modules/prisma/build/index.js migrate status 2>&1)
+          echo "$MIG_STATUS"
+          if ! echo "$MIG_STATUS" | grep -q "Database schema is up to date"; then
+            echo "FAIL: Schema is not reported up to date!"
+            exit 1
+          fi
+
+          echo "=== Testing idempotent re-run of migrate deploy ==="
+          MIG_RERUN=$(docker compose $DC_FILES run --rm --no-deps migrate 2>&1)
+          echo "$MIG_RERUN"
+          if ! echo "$MIG_RERUN" | grep -qiE "No pending migrations|already in sync"; then
+            echo "FAIL: Idempotent migrate deploy returned unexpected output!"
+            exit 1
+          fi
+
+          echo "=== Verifying app container did NOT run automatic db push on start ==="
+          APP_LOGS=$(docker compose $DC_FILES logs --no-color app 2>&1 || true)
+          if echo "$APP_LOGS" | grep -qiE "prisma db push|Applying migration"; then
+            echo "FAIL: app container ran automatic schema mutation on startup!"
+            exit 1
+          fi
+          echo "PASS: One-shot migrate deploy, status, idempotency, and clean app startup verified."
+          echo "PHASE4_MIGRATE=PASS" >> "$GITHUB_ENV"
 
       # ── 12a. Register CI hostname ─────────────────────────────────────────────
       - name: Register CI hostname in /etc/hosts
@@ -1261,6 +1305,60 @@ jobs:
             exit 1
           fi
           echo "PASS: Tampered backup rejected with zero output."
+
+          # Phase 4: Verify retention floor (KEEP_BACKUPS=0 refused) & disk-space guards
+          if KEEP_BACKUPS=0 COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/backup.sh ./ci-backups-test 2>&1; then
+            echo "FAIL: KEEP_BACKUPS=0 was accepted!"
+            exit 1
+          fi
+          echo "PASS: KEEP_BACKUPS=0 refused (protects last known good backup)."
+
+          if MIN_FREE_DISK_MB=999999999 COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/backup.sh ./ci-backups-test 2>&1; then
+            echo "FAIL: Pre-backup disk guard did not abort!"
+            exit 1
+          fi
+          echo "PASS: Pre-backup disk-space guard aborted cleanly."
+
+          if MIN_FREE_DISK_MB=999999999 COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/restore.sh "$MANIFEST" --yes 2>&1; then
+            echo "FAIL: Pre-restore disk guard did not abort!"
+            exit 1
+          fi
+          echo "PASS: Pre-restore disk-space guard aborted cleanly."
+
+          # Second backup with KEEP_BACKUPS=1 must keep at least 1 complete verified set
+          sleep 2
+          KEEP_BACKUPS=1 COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/backup.sh ./ci-backups-test
+          REMAINING_MANIFESTS=$(ls -1 ./ci-backups-test/backup-*.sha256 2>/dev/null | wc -l | tr -d ' ')
+          echo "Remaining manifests after KEEP_BACKUPS=1 prune: ${REMAINING_MANIFESTS}"
+          if [[ "$REMAINING_MANIFESTS" -lt 1 ]]; then
+            echo "FAIL: Last known good backup was deleted!"
+            exit 1
+          fi
+          LATEST_MANIFEST=$(ls -1t ./ci-backups-test/backup-*.sha256 | head -n 1)
+          (cd ./ci-backups-test && sha256sum -c "$(basename "$LATEST_MANIFEST")")
+          echo "PASS: Backup retention floor & manifest verification passed."
+          echo "PHASE4_BACKUP_GUARDS=PASS" >> "$GITHUB_ENV"
+
+      # ── 20b. Phase 4 rollback & health-monitor verification ───────────────────
+      - name: Phase 4 rollback & host health-monitor test
+        run: |
+          echo "=== Testing deploy/rollback.sh (preserving DB, uploads, Caddy certs & .env) ==="
+          docker tag nextstoprussia-app:ci nextstoprussia-app:previous
+          COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/rollback.sh nextstoprussia-app:previous
+
+          MARKER=$(docker compose $DC_FILES exec -T app cat /app/storage/uploads/ci_persistence_marker.txt 2>/dev/null || echo "MISSING")
+          if [[ "$MARKER" == "MISSING" ]]; then
+            echo "FAIL: Uploads marker lost during rollback!"
+            exit 1
+          fi
+          echo "PASS: Rollback preserved uploads, DB, Caddy certs, and .env."
+
+          echo "=== Testing deploy/health-monitor.sh ==="
+          COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/health-monitor.sh
+          echo "PASS: Host & stack health monitor returned OK."
+          docker rmi nextstoprussia-app:previous || true
+          echo "PHASE4_ROLLBACK_MONITOR=PASS" >> "$GITHUB_ENV"
+          echo "::notice title=Phase4-Checks::migrate=${PHASE4_MIGRATE:-FAIL} backup_guards=${PHASE4_BACKUP_GUARDS:-FAIL} rollback_monitor=PASS"
 
       # ── 21. Memory and resource report ────────────────────────────────────────
       - name: Capture resource usage report

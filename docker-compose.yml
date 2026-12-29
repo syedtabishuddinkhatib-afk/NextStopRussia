@@ -48,6 +48,26 @@ services:
     networks:
       - internal
 
+  # Controlled one-shot migration job: runs `prisma migrate deploy` (PostgreSQL advisory-locked)
+  # BEFORE `app` starts. Never runs on `docker compose restart app`.
+  migrate:
+    image: ${APP_IMAGE:-nextstoprussia-app:latest}
+    pull_policy: never
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cms_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-corporate_cms}?schema=public
+      NODE_ENV: production
+    command: ["node", "./node_modules/prisma/build/index.js", "migrate", "deploy"]
+    mem_limit: 256m
+    logging: *default-logging
+    networks:
+      - internal
+
   app:
     image: ${APP_IMAGE:-nextstoprussia-app:latest}
     pull_policy: never
@@ -55,6 +75,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     env_file:
       - .env
     environment:
@@ -84,7 +106,8 @@ services:
     image: caddy:2-alpine
     restart: unless-stopped
     depends_on:
-      - app
+      app:
+        condition: service_healthy
     ports:
       - "80:80"
       - "443:443"

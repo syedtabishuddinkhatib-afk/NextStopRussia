@@ -34,6 +34,6 @@ sudo ufw allow 443/tcp
 sudo ufw --force enable
 
 echo "Done! Log out and back in so docker group membership applies, then run:"
-echo "  cp .env.production.example .env && nano .env"
-echo "  docker compose up -d --build"
-echo "  docker compose exec app npm run db:seed   # First-time setup only"
+echo "  cp .env.production.example .env && chmod 600 .env && nano .env"
+echo "  ./deploy/deploy-on-ec2.sh deploy/artifacts/nextstoprussia-app-TAG.tar.gz"
+echo "  docker compose exec app node /app/prisma/seed.cjs   # First-time setup only"
