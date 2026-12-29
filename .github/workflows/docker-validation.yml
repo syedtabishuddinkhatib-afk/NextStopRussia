@@ -239,27 +239,74 @@ jobs:
       # ── 16. Verify internal services are NOT publicly exposed ─────────────────
       - name: Verify network isolation (postgres & app NOT public)
         run: |
-          # docker compose port can echo the container-internal address even when
-          # no host port is mapped, causing a false positive with grep ":".
-          # Use docker inspect HostBindings instead — empty array = not published.
+          # WHY jq, not Go-template format strings:
+          # docker inspect --format '{{index .HostConfig.PortBindings "5432/tcp"}}'
+          # prints the literal string "<no value>" when the key is absent from the map.
+          # "<no value>" is a non-empty string, so any -n / grep check on it
+          # incorrectly treats a missing binding as an exposed port (false positive).
+          # jq parses the raw JSON directly: a null, missing key, or empty array
+          # all produce the same safe result without ambiguous string output.
 
-          POSTGRES_ID=$(docker compose ps -q postgres)
-          APP_ID=$(docker compose ps -q app)
+          check_not_published() {
+            local SERVICE="$1"
+            local PORT="$2"
+            local CONTAINER_ID
 
-          PG_BOUND=$(docker inspect "$POSTGRES_ID" \
-            --format '{{index .HostConfig.PortBindings "5432/tcp"}}')
-          APP_BOUND=$(docker inspect "$APP_ID" \
-            --format '{{index .HostConfig.PortBindings "3000/tcp"}}')
+            CONTAINER_ID=$(docker compose ps -q "$SERVICE") || {
+              echo "FAIL: could not get container ID for $SERVICE"
+              return 1
+            }
+            if [[ -z "$CONTAINER_ID" ]]; then
+              echo "FAIL: $SERVICE container is not running"
+              return 1
+            fi
 
-          echo "postgres 5432 host bindings: '${PG_BOUND}'"
-          echo "app 3000 host bindings:      '${APP_BOUND}'"
+            # Fetch raw JSON — fail hard if docker inspect itself errors
+            local RAW_JSON
+            RAW_JSON=$(docker inspect "$CONTAINER_ID") || {
+              echo "FAIL: docker inspect failed for $SERVICE ($CONTAINER_ID)"
+              return 1
+            }
 
-          if [[ -n "$PG_BOUND" && "$PG_BOUND" != "[]" ]]; then
-            echo "FAIL: postgres:5432 is exposed publicly — this must not happen!"
-            exit 1
-          fi
-          if [[ -n "$APP_BOUND" && "$APP_BOUND" != "[]" ]]; then
-            echo "FAIL: app:3000 is exposed publicly — this must not happen!"
+            # Extract HostPortBindings for this port.
+            # .HostConfig.PortBindings["5432/tcp"] is null or absent when not mapped.
+            # jq outputs "null" or "[]" for those; both mean not published.
+            local BINDINGS
+            BINDINGS=$(echo "$RAW_JSON" | jq -r \
+              --arg port "${PORT}/tcp" \
+              '.[0].HostConfig.PortBindings[$port] // "null"') || {
+              echo "FAIL: jq parse error for $SERVICE port $PORT"
+              return 1
+            }
+
+            echo "${SERVICE} ${PORT}/tcp host bindings: ${BINDINGS}"
+
+            # Fail only when there is a real non-empty binding array
+            # null, "null", [], and missing keys are all safe
+            local IS_BOUND
+            IS_BOUND=$(echo "$RAW_JSON" | jq \
+              --arg port "${PORT}/tcp" \
+              '.[0].HostConfig.PortBindings[$port] |
+               . != null and (type == "array") and (length > 0) and
+               (.[0].HostPort != null) and (.[0].HostPort != "")') || {
+              echo "FAIL: jq binding evaluation error for $SERVICE port $PORT"
+              return 1
+            }
+
+            if [[ "$IS_BOUND" == "true" ]]; then
+              echo "FAIL: ${SERVICE}:${PORT} is published to a host port — this must not happen!"
+              return 1
+            fi
+
+            echo "PASS: ${SERVICE}:${PORT} has no host port binding."
+            return 0
+          }
+
+          FAIL=0
+          check_not_published postgres 5432 || FAIL=1
+          check_not_published app     3000 || FAIL=1
+
+          if [[ "$FAIL" -ne 0 ]]; then
             exit 1
           fi
           echo "PASS: Only Caddy (8080) is published in CI. postgres and app are internal-only."
