@@ -33,6 +33,10 @@ jobs:
     timeout-minutes: 45
 
     env:
+      # Use CI port override for every docker compose call in this job.
+      # GitHub runners block port 443; the override maps Caddy to 8080:80 only.
+      COMPOSE_FILE: docker-compose.yml:.github/docker-compose.ci-override.yml
+
       # ── Test-only credentials (disposable, never production) ──────────────────
       POSTGRES_DB: ci_nextstoprussia
       POSTGRES_USER: ci_user
@@ -149,6 +153,8 @@ jobs:
       # ── 9. Start the full stack ───────────────────────────────────────────────
       - name: Start Docker Compose stack
         run: |
+          # COMPOSE_FILE env var (set above) loads the CI port override automatically.
+          # Caddy is mapped to 8080:80 only — port 443 is not bound (runner blocks it).
           docker compose up -d
           echo "Stack started. Waiting for health checks..."
 
@@ -206,8 +212,8 @@ jobs:
       # ── 14. Verify app HTTP response ──────────────────────────────────────────
       - name: Verify application HTTP response
         run: |
-          # Caddy proxies port 80 -> app:3000
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost/ || echo "000")
+          # Caddy is mapped to localhost:8080 in CI (see .github/docker-compose.ci-override.yml)
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/ || echo "000")
           echo "HTTP status from Caddy: $HTTP_CODE"
           if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "301" && "$HTTP_CODE" != "302" ]]; then
             echo "FAIL: Unexpected HTTP status $HTTP_CODE"
@@ -215,7 +221,7 @@ jobs:
             docker compose logs app
             exit 1
           fi
-          echo "PASS: Application is reachable via Caddy."
+          echo "PASS: Application is reachable via Caddy on port 8080."
 
       # ── 15. Verify robots.txt (direct to app) ────────────────────────────────
       - name: Verify robots.txt (direct app connectivity)
@@ -241,7 +247,7 @@ jobs:
             echo "FAIL: app:3000 is exposed publicly — this must not happen!"
             exit 1
           fi
-          echo "PASS: Only Caddy (80/443) is published. postgres and app are internal-only."
+          echo "PASS: Only Caddy (8080) is published in CI. postgres and app are internal-only."
 
       # ── 17. Functional tests (skippable) ─────────────────────────────────────
       - name: Functional tests — product creation

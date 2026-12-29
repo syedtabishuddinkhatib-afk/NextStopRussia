@@ -1,0 +1,19 @@
+# CI-only Compose override — applied automatically via COMPOSE_FILE env var.
+#
+# Problem: GitHub ubuntu-latest runners have a process already bound to
+#          port 443, so "docker compose up" fails with:
+#          "failed to bind host port 0.0.0.0:443/tcp: address already in use"
+#
+# Fix: replace Caddy's production port bindings (80:80, 443:443) with a
+#      single HTTP-only binding on 8080:80.
+#
+# SITE_DOMAIN is already set to ":80" in the CI .env, so Caddy never
+# attempts ACME/TLS certificate provisioning.
+#
+# This file is NOT used in production. The base docker-compose.yml
+# (with its 80:80 and 443:443 bindings) is used on the VPS as-is.
+
+services:
+  caddy:
+    ports:
+      - "8080:80"
