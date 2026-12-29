@@ -200,6 +200,15 @@ jobs:
       - name: Show container status
         run: docker compose ps
 
+      # ── 12a. Register CI hostname ─────────────────────────────────────────────
+      - name: Register CI hostname in /etc/hosts
+        run: |
+          # ci.nextstoprussia.test must resolve to 127.0.0.1 for both the HTTP
+          # redirect validation (step 14) and all authenticated curl calls.
+          # Registered here unconditionally so it is available before step 14.
+          echo "127.0.0.1 ci.nextstoprussia.test" | sudo tee -a /etc/hosts
+          echo "PASS: CI hostname registered."
+
       # ── 13. Verify PostgreSQL connectivity ────────────────────────────────────
       - name: Verify PostgreSQL connectivity
         run: |
@@ -212,16 +221,59 @@ jobs:
       # ── 14. Verify app HTTP response ──────────────────────────────────────────
       - name: Verify application HTTP response
         run: |
-          # Caddy is mapped to localhost:8080 in CI (see .github/docker-compose.ci-override.yml)
+          # Step 1: HTTP on port 8080.
+          # With SITE_DOMAIN=ci.nextstoprussia.test Caddy issues a 308 redirect
+          # from http://localhost:8080 to https://ci.nextstoprussia.test (port 443
+          # from Caddy's perspective, served externally on 8443).
+          # 308 is correct here — it is not an application failure.
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/ || echo "000")
-          echo "HTTP status from Caddy: $HTTP_CODE"
-          if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "301" && "$HTTP_CODE" != "302" ]]; then
+          echo "HTTP status from Caddy on :8080: $HTTP_CODE"
+
+          if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "301" || "$HTTP_CODE" == "302" ]]; then
+            echo "PASS: HTTP returned $HTTP_CODE (no redirect expected in this configuration)."
+
+          elif [[ "$HTTP_CODE" == "308" ]]; then
+            # Verify the redirect points to HTTPS on the CI hostname — not a blind accept
+            LOCATION=$(curl -s -o /dev/null -w "%{header_json}" http://localhost:8080/ \
+              | python3 -c "import sys,json; h=json.load(sys.stdin); print(h.get('location',[''])[0])" \
+              2>/dev/null || echo "")
+            echo "Redirect Location: $LOCATION"
+
+            if [[ -z "$LOCATION" ]]; then
+              echo "FAIL: 308 received but no Location header."
+              exit 1
+            fi
+            if [[ "$LOCATION" != https://* ]]; then
+              echo "FAIL: 308 Location is not HTTPS: $LOCATION"
+              exit 1
+            fi
+            if [[ "$LOCATION" != *"ci.nextstoprussia.test"* ]]; then
+              echo "FAIL: 308 Location does not point to ci.nextstoprussia.test: $LOCATION"
+              exit 1
+            fi
+            echo "PASS: HTTP 308 redirect to HTTPS ci.nextstoprussia.test confirmed."
+
+            # Step 2: Verify HTTPS independently on the CI port (8443).
+            # -k because Caddy uses its internal CA cert for ci.nextstoprussia.test.
+            # We do NOT follow the redirect with -L because the Location header uses
+            # the default port 443, which is not what CI publishes (CI uses 8443).
+            HTTPS_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
+              https://ci.nextstoprussia.test:8443/ || echo "000")
+            echo "HTTPS status from Caddy on :8443: $HTTPS_CODE"
+            if [[ "$HTTPS_CODE" != "200" && "$HTTPS_CODE" != "301" && "$HTTPS_CODE" != "302" ]]; then
+              echo "FAIL: HTTPS check returned unexpected status $HTTPS_CODE"
+              docker compose logs caddy
+              docker compose logs app
+              exit 1
+            fi
+            echo "PASS: HTTPS reachable via Caddy on port 8443 ($HTTPS_CODE)."
+
+          else
             echo "FAIL: Unexpected HTTP status $HTTP_CODE"
             docker compose logs caddy
             docker compose logs app
             exit 1
           fi
-          echo "PASS: Application is reachable via Caddy on port 8080."
 
       # ── 15. Verify robots.txt (direct to app) ────────────────────────────────
       - name: Verify robots.txt (direct app connectivity)
@@ -340,16 +392,7 @@ jobs:
             -c "UPDATE \"User\" SET \"mustChangePassword\" = false WHERE email = '${INITIAL_ADMIN_EMAIL}';"
           echo "PASS: mustChangePassword cleared for CI admin."
 
-      # ── 17b. Add CI hostname to /etc/hosts ───────────────────────────────────
-      - name: Add CI hostname to /etc/hosts
-        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
-        run: |
-          # ci.nextstoprussia.test must resolve to localhost so curl can reach
-          # Caddy on port 8443 using the hostname Caddy's TLS cert is issued for.
-          echo "127.0.0.1 ci.nextstoprussia.test" | sudo tee -a /etc/hosts
-          echo "PASS: CI hostname registered."
-
-      # ── 17c. Verify admin account exists ─────────────────────────────────────
+      # ── 17b. Verify admin account exists ─────────────────────────────────────
       - name: Verify CI admin account exists in database
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
