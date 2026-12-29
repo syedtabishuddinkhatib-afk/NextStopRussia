@@ -26,62 +26,59 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_OPTIONS="--max-old-space-size=1024"
 RUN npx next build
 
-# ── Stage 3: Minimal Prisma CLI layer (for idempotent db push, zero devDeps) ──
-FROM base AS prisma-cli
-COPY --from=deps /app/node_modules/prisma ./node_modules/prisma
-COPY --from=deps /app/node_modules/@prisma ./node_modules/@prisma
-# Drop duplicated download cache, generator templates, and duplicate query engine copy
-RUN rm -rf /app/node_modules/@prisma/engines/node_modules \
-           /app/node_modules/prisma/prisma-client \
-           /app/node_modules/prisma/libquery_engine-* \
-           /app/node_modules/prisma/query_engine-* \
-           /app/node_modules/@prisma/client
+# Assemble clean minimal runtime tree in a single directory so runner has ZERO duplicated layers
+RUN mkdir -p /app/runtime-root/prisma /app/runtime-root/storage/uploads /app/runtime-root/storage/attachments \
+  && cp -a /app/.next/standalone/. /app/runtime-root/ \
+  && cp -a /app/.next/static /app/runtime-root/.next/static \
+  && cp -a /app/public /app/runtime-root/public \
+  && rm -rf /app/runtime-root/.env /app/runtime-root/.env.* /app/runtime-root/src /app/runtime-root/deploy \
+            /app/runtime-root/AGENTS.md /app/runtime-root/README.md /app/runtime-root/Dockerfile \
+            /app/runtime-root/docker-compose.yml /app/runtime-root/Caddyfile /app/runtime-root/eslint.config.mjs \
+            /app/runtime-root/next.config.ts /app/runtime-root/tsconfig.json /app/runtime-root/tsconfig.tsbuildinfo \
+            /app/runtime-root/prisma/*.db /app/runtime-root/prisma/*.db-journal /app/runtime-root/prisma/*.ts \
+  && cp -a /app/prisma/schema.prisma /app/runtime-root/prisma/schema.prisma \
+  && cp -a /app/dist-seed/. /app/runtime-root/prisma/ \
+  && mkdir -p /app/runtime-root/node_modules/@img /app/runtime-root/node_modules/@prisma \
+  && cp -a /app/node_modules/@img/. /app/runtime-root/node_modules/@img/ \
+  && cp -a /app/node_modules/sharp /app/runtime-root/node_modules/ \
+  && cp -a /app/node_modules/detect-libc /app/runtime-root/node_modules/ \
+  && cp -a /app/node_modules/.prisma /app/runtime-root/node_modules/ \
+  && cp -a /app/node_modules/@prisma/client /app/runtime-root/node_modules/@prisma/ \
+  && cp -a /app/node_modules/prisma /app/runtime-root/node_modules/ \
+  && cp -a /app/node_modules/@prisma/engines /app/runtime-root/node_modules/@prisma/ \
+  && cp -a /app/node_modules/@prisma/config /app/runtime-root/node_modules/@prisma/ \
+  && cp -a /app/node_modules/@prisma/debug /app/runtime-root/node_modules/@prisma/ \
+  && cp -a /app/node_modules/@prisma/engines-version /app/runtime-root/node_modules/@prisma/ \
+  && cp -a /app/node_modules/@prisma/fetch-engine /app/runtime-root/node_modules/@prisma/ \
+  && cp -a /app/node_modules/@prisma/get-platform /app/runtime-root/node_modules/@prisma/ \
+  && rm -rf /app/runtime-root/node_modules/@prisma/engines/node_modules \
+            /app/runtime-root/node_modules/prisma/prisma-client \
+            /app/runtime-root/node_modules/prisma/libquery_engine-* \
+            /app/runtime-root/node_modules/prisma/query_engine-* \
+            /app/runtime-root/node_modules/prisma/README.md \
+            /app/runtime-root/node_modules/.prisma/client/*.d.ts \
+            /app/runtime-root/node_modules/@prisma/client/runtime/*.map \
+            /app/runtime-root/node_modules/next/dist/compiled/@edge-runtime/primitives/*.map
 
-# ── Stage 4: Minimal production runtime ───────────────────────────────────────
+# ── Stage 3: Minimal production runtime (single clean COPY layer!) ────────────
 FROM base AS runner
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV HOSTNAME="0.0.0.0"
 ENV PORT=3000
+ENV HOME="/tmp"
 
 RUN addgroup --system --gid 1001 nodejs && adduser --system --uid 1001 nextjs
 
-# Copy Next.js standalone server + static assets + public assets
-COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-COPY --from=builder --chown=nextjs:nodejs /app/public ./public
-
-# Remove any residual non-runtime files traced by dynamic UPLOAD_DIR path analysis
-RUN rm -rf /app/.env /app/.env.* /app/src /app/deploy /app/AGENTS.md /app/README.md \
-           /app/Dockerfile /app/docker-compose.yml /app/Caddyfile /app/eslint.config.mjs \
-           /app/next.config.ts /app/tsconfig.json /app/tsconfig.tsbuildinfo \
-           /app/prisma/*.db /app/prisma/*.db-journal /app/prisma/*.ts
-
-# Ensure full Sharp native binaries for linux-musl-x64 are present (standalone tracing omits libvips)
-COPY --from=deps --chown=nextjs:nodejs /app/node_modules/@img ./node_modules/@img
-COPY --from=deps --chown=nextjs:nodejs /app/node_modules/sharp ./node_modules/sharp
-COPY --from=deps --chown=nextjs:nodejs /app/node_modules/detect-libc ./node_modules/detect-libc
-
-# Ensure Prisma generated client + PostgreSQL engine + minimal CLI for startup db push
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules/.prisma ./node_modules/.prisma
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules/@prisma/client ./node_modules/@prisma/client
-COPY --from=prisma-cli --chown=nextjs:nodejs /app/node_modules/prisma ./node_modules/prisma
-COPY --from=prisma-cli --chown=nextjs:nodejs /app/node_modules/@prisma/engines ./node_modules/@prisma/engines
-COPY --from=prisma-cli --chown=nextjs:nodejs /app/node_modules/@prisma/config ./node_modules/@prisma/config
-COPY --from=prisma-cli --chown=nextjs:nodejs /app/node_modules/@prisma/debug ./node_modules/@prisma/debug
-COPY --from=prisma-cli --chown=nextjs:nodejs /app/node_modules/@prisma/engines-version ./node_modules/@prisma/engines-version
-COPY --from=prisma-cli --chown=nextjs:nodejs /app/node_modules/@prisma/fetch-engine ./node_modules/@prisma/fetch-engine
-COPY --from=prisma-cli --chown=nextjs:nodejs /app/node_modules/@prisma/get-platform ./node_modules/@prisma/get-platform
-
-# Copy PostgreSQL Prisma schema + pre-bundled seed scripts (no tsx/src required)
-COPY --from=builder --chown=nextjs:nodejs /app/prisma/schema.prisma ./prisma/schema.prisma
-COPY --from=builder --chown=nextjs:nodejs /app/dist-seed ./prisma
-
-# Runtime persistent storage directories
-RUN mkdir -p /app/storage/uploads /app/storage/attachments && chown -R nextjs:nodejs /app/storage
+COPY --from=builder --chown=nextjs:nodejs /app/runtime-root ./
 
 USER nextjs
 EXPOSE 3000
+
+# Build-time smoke check inside runner as non-root user
+RUN node -e "const s = require('sharp'); console.log('sharp ok, libvips:', s.versions.vips);" \
+  && node -e "const { PrismaClient } = require('@prisma/client'); console.log('prisma client ok:', typeof PrismaClient);" \
+  && node ./node_modules/prisma/build/index.js --version
 
 # Push schema (idempotent, uses bundled local CLI — zero network download) then exec standalone server
 CMD ["sh", "-c", "node ./node_modules/prisma/build/index.js db push --skip-generate && exec node server.js"]
