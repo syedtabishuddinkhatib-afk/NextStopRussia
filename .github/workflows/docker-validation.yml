@@ -15,6 +15,7 @@ on:
     branches: ['**']
     paths:
       - 'Dockerfile'
+      - 'next.config.ts'
       - 'docker-compose.yml'
       - 'Caddyfile'
       - '.dockerignore'
@@ -186,12 +187,26 @@ jobs:
           echo "BUILD_DURATION=${DURATION}s" >> "$GITHUB_ENV"
           echo "Image build took ${DURATION}s"
 
-      # ── 8. Report image size ──────────────────────────────────────────────────
-      - name: Report Docker image size
+      # ── 8. Report image size & layer breakdown ────────────────────────────────
+      - name: Report Docker image size and layers
         run: |
           echo "=== Docker Image Size ==="
-          docker images nextstoprussia-app:ci --format "Size: {{.Size}}"
+          IMAGE_HUMAN=$(docker images nextstoprussia-app:ci --format "{{.Size}}")
+          IMAGE_BYTES=$(docker image inspect nextstoprussia-app:ci --format "{{.Size}}")
+          echo "IMAGE_HUMAN=${IMAGE_HUMAN}" >> "$GITHUB_ENV"
+          echo "IMAGE_BYTES=${IMAGE_BYTES}" >> "$GITHUB_ENV"
+          echo "Size (docker images): ${IMAGE_HUMAN}"
+          echo "Size (exact bytes):   ${IMAGE_BYTES}"
+          python3 -c "import os; b=int(os.environ['IMAGE_BYTES']); mib=b/1048576; mb=b/1000000; red_gb=(1430.0-mb)/1430.0*100; red_gib=(1464.32-mib)/1464.32*100; print(f'Decimal: {mb:.1f} MB (vs 1430 MB = {red_gb:.1f}% reduction)'); print(f'Binary:  {mib:.1f} MiB (vs 1.43 GiB = {red_gib:.1f}% reduction)')"
+          echo ""
+          echo "=== Docker Image History (layer sizes) ==="
+          docker history --human=true --format "{{.Size}}\t{{.CreatedBy}}" nextstoprussia-app:ci | head -n 35 | tee /tmp/ci_layers.txt
+          echo ""
+          echo "=== Runner Docker System DF (NOT an EC2 estimate) ==="
           docker system df
+          LAYERS_TOP=$(docker history --human=true --format "{{.Size}} {{.CreatedBy}}" nextstoprussia-app:ci | awk '$1 != "0B"' | head -n 8 | cut -c1-55 | tr '\n' '|' | sed 's/|$//')
+          echo "::notice title=Phase3-Image::size=${IMAGE_HUMAN} bytes=${IMAGE_BYTES} build=${BUILD_DURATION} prev=1.43GB"
+          echo "::notice title=Phase3-Layers::${LAYERS_TOP}"
 
       # ── 9. Assert resolved Caddy port mappings before startup ───────────────
       - name: Assert CI Compose port mappings (pre-start)
@@ -455,14 +470,11 @@ jobs:
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
           # The seed is fully idempotent: roles use upsert, admin uses findUnique guard.
-          # Running it here is safe and will not overwrite any existing production data
-          # because this is a fresh disposable CI database.
-          # DATABASE_URL in .env points to the CI postgres container only.
+          # Pre-bundled to standalone CJS in Dockerfile builder stage (no tsx/src required).
+          echo "Verifying pre-bundled seed scripts in container..."
+          docker compose $DC_FILES exec -T app ls -lh /app/prisma/
           echo "Running database seed (idempotent)..."
-          docker compose $DC_FILES exec -T app sh -c '
-            cd /app
-            npx tsx prisma/seed.ts
-          '
+          docker compose $DC_FILES exec -T app node /app/prisma/seed.cjs
           echo "PASS: CI database seeded."
 
       # ── 17a. Clear mustChangePassword for CI admin ────────────────────────────
@@ -496,10 +508,33 @@ jobs:
           fi
           echo "PASS: Admin account exists and is ready for login."
 
+      # ── 17c. Start 1-second continuous container memory sampler ───────────────
+      - name: Start 1-second docker stats memory sampler
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          echo "idle" > /tmp/ci_phase.txt
+          echo "timestamp,phase,container,mem_usage,mem_pct,cpu_pct" > /tmp/docker_stats.csv
+          nohup bash -c '
+            while [ ! -f /tmp/ci_stop_sampler ]; do
+              TS=$(date +%s)
+              PHASE=$(cat /tmp/ci_phase.txt 2>/dev/null || echo "unknown")
+              docker stats --no-stream --format "{{.Name}},{{.MemUsage}},{{.MemPerc}},{{.CPUPerc}}" 2>/dev/null \
+                | while IFS= read -r line; do
+                    [ -n "$line" ] && echo "${TS},${PHASE},${line}" >> /tmp/docker_stats.csv
+                  done
+              sleep 1
+            done
+          ' > /tmp/ci_sampler.log 2>&1 &
+          echo "SAMPLER_PID=$!" >> "$GITHUB_ENV"
+          echo "Sampling idle baseline for 10 seconds..."
+          sleep 10
+          echo "PASS: 1s memory sampler started (idle samples collected)."
+
       # ── 18. Functional tests (skippable) ─────────────────────────────────────
       - name: Functional tests — admin login (HTTPS + Secure cookie)
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
+          echo "admin_dashboard" > /tmp/ci_phase.txt
           # All authenticated requests go via Caddy HTTPS on ci.nextstoprussia.test:8443.
           # -k skips certificate verification for Caddy's internal (self-signed) CA cert.
           # This is CI-only; production uses Let's Encrypt via a real domain.
@@ -556,9 +591,46 @@ jobs:
           fi
           echo "PASS: Admin login succeeded with Secure cookie."
 
+      - name: Load test — public browsing & admin dashboard
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          COOKIE_JAR="/tmp/ci_cookies.txt"
+          echo "public_browse" > /tmp/ci_phase.txt
+          PUBLIC_ERR=0
+          for ROUTE in \
+            "/" "/about" "/contact" "/study-in-russia" "/study-in-russia/universities" \
+            "/travel-in-russia" "/travel-in-russia/packages" "/travel-in-russia/guide-support" \
+            "/workforce-solutions" "/pharmaceutical-business" "/pharmaceutical-business/consultancy" \
+            "/pharmaceutical-business/products" "/ayurvedic-products" "/veterinary-medicines" \
+            "/partners" "/news" "/sitemap.xml" "/robots.txt"; do
+            CODE=$(curl -sk -o /dev/null -w "%{http_code}" "${CI_BASE}${ROUTE}" || echo "000")
+            echo "  GET ${ROUTE} -> ${CODE}"
+            if [[ ! "$CODE" =~ ^(200|301|302|307|308)$ ]]; then
+              PUBLIC_ERR=$((PUBLIC_ERR + 1))
+            fi
+          done
+          echo "PUBLIC_ERRORS=${PUBLIC_ERR}" >> "$GITHUB_ENV"
+          echo "Public browse errors: ${PUBLIC_ERR}"
+
+          echo "admin_dashboard" > /tmp/ci_phase.txt
+          ADMIN_ERR=0
+          for ROUTE in \
+            "/admin" "/api/admin/dashboard" "/api/admin/products?domain=pharma" \
+            "/api/admin/enquiries" "/api/admin/media" "/api/admin/branding"; do
+            CODE=$(curl -sk -b "$COOKIE_JAR" -o /dev/null -w "%{http_code}" "${CI_BASE}${ROUTE}" || echo "000")
+            echo "  GET ${ROUTE} -> ${CODE}"
+            if [[ ! "$CODE" =~ ^(200|301|302|307|308)$ ]]; then
+              ADMIN_ERR=$((ADMIN_ERR + 1))
+            fi
+          done
+          echo "ADMIN_ERRORS=${ADMIN_ERR}" >> "$GITHUB_ENV"
+          echo "Admin browse errors: ${ADMIN_ERR}"
+          echo "PASS: Public browsing and admin dashboard completed."
+
       - name: Functional tests — pharma product creation & listing
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
+          echo "product_crud" > /tmp/ci_phase.txt
           COOKIE_JAR="/tmp/ci_cookies.txt"
 
           # Create a pharma product (requires MANAGE_CATALOGS permission)
@@ -666,6 +738,7 @@ jobs:
       - name: Functional tests — enquiry submission & admin management
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
+          echo "enquiry_and_csv" > /tmp/ci_phase.txt
           COOKIE_JAR="/tmp/ci_cookies.txt"
 
           # Public enquiry submission (no auth — still via HTTPS for consistency)
@@ -746,6 +819,7 @@ jobs:
       - name: Functional tests — media upload
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
+          echo "media_upload_sharp" > /tmp/ci_phase.txt
           COOKIE_JAR="/tmp/ci_cookies.txt"
 
           # Create a valid 1x1 PNG (verified CRC for sharp/libpng)
@@ -793,6 +867,254 @@ jobs:
             fi
             echo "PASS: Media upload succeeded ($UPLOAD_CODE)."
           fi
+
+          # Realistic 1600x1200 noisy RGB PNG upload to stress sharp + libvips inside 420 MiB cap
+          python3 - << 'PYEOF'
+          import os, struct, zlib
+          w, h = 1600, 1200
+          raw = bytearray()
+          row_bytes = w * 3
+          for y in range(h):
+              raw.append(0)
+              raw.extend(os.urandom(row_bytes))
+          def chunk(tag, data):
+              c = tag + data
+              return struct.pack("!I", len(data)) + c + struct.pack("!I", zlib.crc32(c) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n"
+          png += chunk(b"IHDR", struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0))
+          png += chunk(b"IDAT", zlib.compress(bytes(raw), level=1))
+          png += chunk(b"IEND", b"")
+          with open("/tmp/ci_large_1600x1200.png", "wb") as f:
+              f.write(png)
+          print(f"Generated 1600x1200 PNG: {len(png)/1048576:.2f} MiB")
+          PYEOF
+
+          LARGE_RESP=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+            -F "file=@/tmp/ci_large_1600x1200.png;type=image/png" \
+            "${CI_BASE}/api/admin/media" \
+            -w "\n%{http_code}")
+          LARGE_CODE=$(echo "$LARGE_RESP" | tail -1)
+          LARGE_BODY=$(echo "$LARGE_RESP" | head -n -1)
+          echo "Large 1600x1200 PNG->WebP upload status: $LARGE_CODE"
+          if [[ "$LARGE_CODE" != "200" && "$LARGE_CODE" != "201" ]]; then
+            echo "FAIL: Large image upload returned $LARGE_CODE: $LARGE_BODY"
+            exit 1
+          fi
+          LARGE_SIZE=$(echo "$LARGE_BODY" | python3 -c "import sys,json; print(json.load(sys.stdin).get('item',{}).get('sizeBytes',0))" 2>/dev/null || echo "0")
+          echo "PASS: 1600x1200 PNG converted to WebP (${LARGE_SIZE} bytes)."
+          rm -f /tmp/ci_large_1600x1200.png
+
+          # Customer enquiry attachment upload test (valid minimal PDF)
+          printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%%%EOF\n' > /tmp/ci_itin.pdf
+          ATT_RESP=$(curl -sk \
+            -F "file=@/tmp/ci_itin.pdf;type=application/pdf" \
+            "${CI_BASE}/api/enquiries/attachment" \
+            -w "\n%{http_code}")
+          ATT_CODE=$(echo "$ATT_RESP" | tail -1)
+          echo "Attachment upload status: $ATT_CODE"
+          if [[ "$ATT_CODE" != "200" && "$ATT_CODE" != "201" ]]; then
+            echo "FAIL: Attachment upload returned $ATT_CODE: $ATT_RESP"
+            exit 1
+          fi
+          echo "PASS: Customer attachment upload succeeded."
+          rm -f /tmp/ci_itin.pdf
+
+      # ── 17d. Simultaneous DB writes & concurrent HTTP workload ────────────────
+      - name: Load test — simultaneous DB writes & concurrent HTTP requests
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          COOKIE_JAR="/tmp/ci_cookies.txt"
+
+          echo "simultaneous_db_writes" > /tmp/ci_phase.txt
+          WRITE_TMP="/tmp/ci_write_codes.txt"
+          : > "$WRITE_TMP"
+          # 6 parallel product creates + 5 parallel enquiry posts (within RATE_LIMIT_ENQUIRY_MAX=12)
+          for i in $(seq 1 6); do
+            (
+              CODE=$(curl -sk -b "$COOKIE_JAR" \
+                -X POST "${CI_BASE}/api/admin/products" \
+                -H "Content-Type: application/json" \
+                -d "{\"domain\":\"pharma\",\"name\":\"CI Load Product ${i}\",\"slug\":\"ci-load-product-${i}\",\"shortDescription\":\"Disposable load test\",\"description\":\"Concurrent write test\",\"status\":\"published\"}" \
+                -o /dev/null -w "%{http_code}" || echo "000")
+              echo "product_${i}=${CODE}" >> "$WRITE_TMP"
+            ) &
+          done
+          for i in $(seq 1 5); do
+            (
+              CODE=$(curl -sk \
+                -X POST "${CI_BASE}/api/enquiries" \
+                -H "Content-Type: application/json" \
+                -d "{\"category\":\"general\",\"fullName\":\"CI Load User ${i}\",\"email\":\"ciload${i}@ci.invalid\",\"message\":\"Concurrent enquiry write test number ${i}\",\"privacyConsent\":true}" \
+                -o /dev/null -w "%{http_code}" || echo "000")
+              echo "enquiry_${i}=${CODE}" >> "$WRITE_TMP"
+            ) &
+          done
+          wait
+          cat "$WRITE_TMP" | sort
+          WRITE_ERR=$(grep -vE '=(200|201)$' "$WRITE_TMP" | wc -l | tr -d ' ')
+          echo "WRITE_ERRORS=${WRITE_ERR}" >> "$GITHUB_ENV"
+          echo "Simultaneous DB write errors: ${WRITE_ERR}/11"
+
+          echo "concurrent_http_load" > /tmp/ci_phase.txt
+          LOAD_TMP="/tmp/ci_load_codes.txt"
+          : > "$LOAD_TMP"
+          LOAD_START=$(date +%s)
+          URLS=(
+            "${CI_BASE}/"
+            "${CI_BASE}/study-in-russia/universities"
+            "${CI_BASE}/travel-in-russia/packages"
+            "${CI_BASE}/travel-in-russia/guide-support"
+            "${CI_BASE}/pharmaceutical-business/products"
+            "${CI_BASE}/ayurvedic-products"
+            "${CI_BASE}/veterinary-medicines"
+            "${CI_BASE}/partners"
+            "${CI_BASE}/workforce-solutions"
+            "${CI_BASE}/contact"
+          )
+          # 8 concurrent workers x 10 requests = 80 total HTTP requests
+          for w in $(seq 1 8); do
+            (
+              for j in $(seq 0 9); do
+                U="${URLS[$(((j + w) % 10))]}"
+                CODE=$(curl -sk -o /dev/null -w "%{http_code}" "$U" || echo "000")
+                echo "$CODE" >> "$LOAD_TMP"
+              done
+            ) &
+          done
+          wait
+          LOAD_END=$(date +%s)
+          LOAD_DUR=$((LOAD_END - LOAD_START))
+          LOAD_TOTAL=$(wc -l < "$LOAD_TMP" | tr -d ' ')
+          LOAD_ERR=$(grep -vE '^(200|301|302|307|308)$' "$LOAD_TMP" | wc -l | tr -d ' ')
+          echo "LOAD_TOTAL=${LOAD_TOTAL}" >> "$GITHUB_ENV"
+          echo "LOAD_ERRORS=${LOAD_ERR}" >> "$GITHUB_ENV"
+          echo "LOAD_DURATION=${LOAD_DUR}s" >> "$GITHUB_ENV"
+          echo "Concurrent HTTP load: ${LOAD_TOTAL} requests in ${LOAD_DUR}s, errors=${LOAD_ERR}"
+          sort "$LOAD_TMP" | uniq -c
+          rm -f "$WRITE_TMP" "$LOAD_TMP"
+
+      # ── 17e. Stop 1s sampler & compute peak/avg/OOM/restart telemetry ─────────
+      - name: Stop memory sampler & analyze container telemetry
+        if: always()
+        run: |
+          touch /tmp/ci_stop_sampler
+          sleep 2
+          python3 - << 'PYEOF' > /tmp/ci_telemetry_summary.txt
+          import csv, os, re
+          from collections import defaultdict
+
+          path = "/tmp/docker_stats.csv"
+          if not os.path.exists(path):
+              print("No docker_stats.csv found.")
+              raise SystemExit(0)
+
+          def to_mib(val):
+              val = val.strip()
+              m = re.match(r"([0-9.]+)\s*(B|KiB|MiB|GiB|kB|MB|GB)", val)
+              if not m:
+                  return 0.0
+              num = float(m.group(1))
+              unit = m.group(2)
+              if unit == "B": return num / 1048576
+              if unit == "KiB": return num / 1024
+              if unit == "MiB": return num
+              if unit == "GiB": return num * 1024
+              if unit == "kB": return num * 1000 / 1048576
+              if unit == "MB": return num * 1000000 / 1048576
+              if unit == "GB": return num * 1000000000 / 1048576
+              return 0.0
+
+          def short_name(name):
+              for svc in ("postgres", "caddy", "app"):
+                  if svc in name:
+                      return svc
+              return name
+
+          by_svc = defaultdict(list)
+          by_svc_limit = {}
+          by_ts = defaultdict(float)
+          by_phase_svc = defaultdict(list)
+          samples = set()
+
+          with open(path) as f:
+              reader = csv.DictReader(f)
+              for row in reader:
+                  ts = row.get("timestamp", "").strip()
+                  phase = row.get("phase", "unknown").strip()
+                  svc = short_name(row.get("container", ""))
+                  usage = row.get("mem_usage", "")
+                  if "/" not in usage:
+                      continue
+                  u_str, l_str = usage.split("/", 1)
+                  u_mib = to_mib(u_str)
+                  l_mib = to_mib(l_str)
+                  samples.add(ts)
+                  by_svc[svc].append(u_mib)
+                  by_svc_limit[svc] = l_mib
+                  by_ts[ts] += u_mib
+                  by_phase_svc[(phase, svc)].append(u_mib)
+
+          print(f"Total 1s poll ticks: {len(samples)}")
+          print("=== Per-Container Memory (MiB) ===")
+          for svc in sorted(by_svc.keys()):
+              vals = by_svc[svc]
+              avg = sum(vals) / len(vals)
+              peak = max(vals)
+              lim = by_svc_limit.get(svc, 0.0)
+              pct = (peak / lim * 100) if lim > 0 else 0.0
+              print(f"  {svc:<10} avg={avg:6.2f} MiB  peak={peak:6.2f} MiB  limit={lim:6.1f} MiB  peak%={pct:5.1f}%  n={len(vals)}")
+
+          if by_ts:
+              comb_vals = list(by_ts.values())
+              print(f"  COMBINED   avg={sum(comb_vals)/len(comb_vals):6.2f} MiB  peak={max(comb_vals):6.2f} MiB  cap=676.0 MiB  peak%={max(comb_vals)/676.0*100:5.1f}%")
+
+          print("=== Per-Phase Peak Memory (MiB) ===")
+          phases = []
+          for (ph, _s) in by_phase_svc.keys():
+              if ph not in phases:
+                  phases.append(ph)
+          for ph in phases:
+              parts = []
+              for svc in ("app", "postgres", "caddy"):
+                  vs = by_phase_svc.get((ph, svc), [])
+                  if vs:
+                      parts.append(f"{svc}={max(vs):.1f}")
+              if parts:
+                  print(f"  {ph:<24} " + "  ".join(parts))
+
+          # Compact single-line summary for annotation
+          parts = []
+          for svc in ("app", "postgres", "caddy"):
+              vs = by_svc.get(svc, [])
+              if vs:
+                  parts.append(f"{svc}:avg={sum(vs)/len(vs):.1f}/pk={max(vs):.1f}MiB")
+          if by_ts:
+              parts.append(f"comb:avg={sum(by_ts.values())/len(by_ts):.1f}/pk={max(by_ts.values()):.1f}MiB")
+          with open("/tmp/ci_telemetry_oneliner.txt", "w") as out:
+              out.write(" ".join(parts))
+          PYEOF
+          cat /tmp/ci_telemetry_summary.txt
+
+          echo "=== OOM, Restart & Cgroup Check ===" | tee /tmp/ci_oom_summary.txt
+          OOM_SUMMARY=""
+          for SVC in app postgres caddy; do
+            CID=$(docker compose $DC_FILES ps -q "$SVC" 2>/dev/null || echo "")
+            if [[ -n "$CID" ]]; then
+              INFO=$(docker inspect "$CID" --format "OOMKilled={{.State.OOMKilled}} RestartCount={{.RestartCount}} Status={{.State.Status}}" 2>/dev/null || echo "inspect_err")
+              SWAP=$(docker exec "$CID" sh -c 'cat /sys/fs/cgroup/memory.swap.current 2>/dev/null || echo n/a' 2>/dev/null || echo "n/a")
+              OOM_EV=$(docker exec "$CID" sh -c 'grep -E "^(oom|oom_kill)" /sys/fs/cgroup/memory.events 2>/dev/null | tr "\n" " " || echo n/a' 2>/dev/null || echo "n/a")
+              echo "  ${SVC}: ${INFO} swap_bytes=${SWAP} cgroup_oom=[${OOM_EV}]" | tee -a /tmp/ci_oom_summary.txt
+              OOM_SUMMARY="${OOM_SUMMARY}${SVC}(${INFO},swap=${SWAP}) "
+            fi
+          done
+          PG_ERRS=$(docker compose $DC_FILES logs --no-color postgres 2>/dev/null | grep -ciE 'FATAL|PANIC|out of memory|OOM' || true)
+          echo "  PostgreSQL fatal/OOM log hits: ${PG_ERRS}" | tee -a /tmp/ci_oom_summary.txt
+          echo "  HTTP errors: public=${PUBLIC_ERRORS:-n/a} admin=${ADMIN_ERRORS:-n/a} writes=${WRITE_ERRORS:-n/a}/11 load=${LOAD_ERRORS:-n/a}/${LOAD_TOTAL:-n/a} (${LOAD_DURATION:-n/a})" | tee -a /tmp/ci_oom_summary.txt
+          echo "  Host swap:" | tee -a /tmp/ci_oom_summary.txt
+          free -m | tee -a /tmp/ci_oom_summary.txt
+          ONELINER=$(cat /tmp/ci_telemetry_oneliner.txt 2>/dev/null || echo "none")
+          echo "::notice title=Phase3-Memory::${ONELINER}"
+          echo "::notice title=Phase3-OOM-HTTP::pg_err=${PG_ERRS} pub_err=${PUBLIC_ERRORS:-na} adm_err=${ADMIN_ERRORS:-na} wr_err=${WRITE_ERRORS:-na}/11 ld_err=${LOAD_ERRORS:-na}/${LOAD_TOTAL:-na} ${OOM_SUMMARY}"
 
       # ── 18. Test persistent storage ───────────────────────────────────────────
       - name: Test persistent storage (write-then-restart-then-read)
@@ -954,31 +1276,48 @@ jobs:
           echo "        far tighter. See docker-compose.yml mem_limit values."
           echo "======================================================================"
 
-      # ── 22. Upload resource report as artifact ────────────────────────────────
+      # ── 22. Upload resource report as artifact & step summary ─────────────────
       - name: Save resource report to file
         if: always()
         run: |
           {
-            echo "Docker Validation Report — $(date -u)"
+            echo "Docker Validation Report (Phase 3) — $(date -u)"
             echo "Git SHA: ${{ github.sha }}"
-            echo "Runner OS: ${{ runner.os }}"
+            echo "Runner OS: ${{ runner.os }} (NOT equivalent to AWS t3.micro 1 GiB OS)"
+            echo "Host CPU: $(nproc) | Host RAM: $(free -h | awk '/Mem:/{print $2}')"
+            echo ""
+            echo "=== Image Size & Build ==="
+            echo "Size (docker images): ${IMAGE_HUMAN:-unknown}"
+            echo "Size (exact bytes):   ${IMAGE_BYTES:-unknown}"
+            echo "Previous baseline:    1.43 GB (build 70s)"
+            echo "Build duration:       ${BUILD_DURATION:-unknown}"
+            echo ""
+            echo "=== Layer Breakdown (top 35) ==="
+            cat /tmp/ci_layers.txt 2>/dev/null || echo "unavailable"
+            echo ""
+            echo "=== 1-Second Continuous Telemetry ==="
+            cat /tmp/ci_telemetry_summary.txt 2>/dev/null || echo "unavailable"
+            echo ""
+            echo "=== OOM, Restart & HTTP Error Summary ==="
+            cat /tmp/ci_oom_summary.txt 2>/dev/null || echo "unavailable"
             echo ""
             echo "=== Container Status ==="
             docker compose $DC_FILES ps
             echo ""
-            echo "=== Memory Usage ==="
+            echo "=== Snapshot Memory Usage ==="
             docker stats --no-stream --format \
               "{{.Name}}  Mem: {{.MemUsage}}  ({{.MemPerc}})  CPU: {{.CPUPerc}}"
             echo ""
-            echo "=== Image Size ==="
-            docker images nextstoprussia-app:ci --format "{{.Repository}}:{{.Tag}}  {{.Size}}"
-            echo ""
-            echo "=== Disk Usage ==="
-            docker system df
-            echo ""
-            echo "Build duration: ${BUILD_DURATION}"
+            echo "=== Note on Storage ==="
+            echo "Runner aggregate docker system df is NOT used as an EC2 disk estimate."
           } > /tmp/docker-validation-report.txt
           cat /tmp/docker-validation-report.txt
+          {
+            echo "## Phase 3 Docker Validation Summary"
+            echo '```'
+            cat /tmp/docker-validation-report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload resource report
         if: always()
@@ -1012,5 +1351,5 @@ jobs:
         run: |
           docker compose $DC_FILES down --volumes --remove-orphans || true
           docker rmi nextstoprussia-app:ci || true
-          rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png /tmp/ci_enquiries_export.csv || true
+          rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png /tmp/ci_enquiries_export.csv /tmp/ci_stop_sampler /tmp/ci_phase.txt /tmp/docker_stats.csv /tmp/ci_layers.txt /tmp/ci_telemetry_summary.txt /tmp/ci_telemetry_oneliner.txt /tmp/ci_oom_summary.txt /tmp/ci_sampler.log || true
           echo "PASS: Cleanup complete."

@@ -36,6 +36,27 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  output: "standalone",
+  outputFileTracingExcludes: {
+    "*": [
+      "./.env",
+      "./.env.*",
+      "./src/**/*",
+      "./deploy/**/*",
+      "./AGENTS.md",
+      "./README.md",
+      "./Dockerfile",
+      "./docker-compose.yml",
+      "./Caddyfile",
+      "./eslint.config.mjs",
+      "./next.config.ts",
+      "./tsconfig.json",
+      "./tsconfig.tsbuildinfo",
+      "./prisma/*.db",
+      "./prisma/*.db-journal",
+      "./storage/**/*",
+    ],
+  },
   poweredByHeader: false,
   allowedDevOrigins: ["192.168.1.47", "192.168.56.1", "localhost", "127.0.0.1"],
   serverExternalPackages: ["sharp", "nodemailer"],
