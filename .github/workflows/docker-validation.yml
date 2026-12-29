@@ -173,11 +173,17 @@ jobs:
       # ── 6. Build linux/amd64 production image ─────────────────────────────────
       - name: Build linux/amd64 Docker image
         run: |
-          docker build \
+          if ! docker build \
             --platform linux/amd64 \
             --tag nextstoprussia-app:ci \
             --progress=plain \
-            .
+            . > /tmp/ci_build.log 2>&1; then
+            tail -n 80 /tmp/ci_build.log
+            FAIL_MSG=$(tail -n 18 /tmp/ci_build.log | tr '\n' ' ' | tr -s ' ' | cut -c1-450)
+            echo "::notice title=Phase3-BuildFail::${FAIL_MSG}"
+            exit 1
+          fi
+          tail -n 40 /tmp/ci_build.log
 
       # ── 7. Record build duration ──────────────────────────────────────────────
       - name: Record build duration

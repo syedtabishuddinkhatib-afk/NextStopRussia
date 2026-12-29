@@ -52,9 +52,6 @@ RUN mkdir -p /app/runtime-root/prisma /app/runtime-root/storage/uploads /app/run
   && cp -a /app/node_modules/@prisma/fetch-engine /app/runtime-root/node_modules/@prisma/ \
   && cp -a /app/node_modules/@prisma/get-platform /app/runtime-root/node_modules/@prisma/ \
   && rm -rf /app/runtime-root/node_modules/@prisma/engines/node_modules \
-            /app/runtime-root/node_modules/prisma/prisma-client \
-            /app/runtime-root/node_modules/prisma/libquery_engine-* \
-            /app/runtime-root/node_modules/prisma/query_engine-* \
             /app/runtime-root/node_modules/prisma/README.md \
             /app/runtime-root/node_modules/.prisma/client/*.d.ts \
             /app/runtime-root/node_modules/@prisma/client/runtime/*.map \
