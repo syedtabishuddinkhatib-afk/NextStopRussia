@@ -73,6 +73,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # ── 1b. Setup Node.js 22 (required by deploy/crypto-backup.mjs) ───────────
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       # ── 2. Verify Docker environment ──────────────────────────────────────────
       - name: Verify Docker Engine
         run: |
@@ -842,6 +848,13 @@ jobs:
       # ── 20. Backup encryption & integrity tests ───────────────────────────────
       - name: Backup encryption and integrity test
         run: |
+          echo "Host node: $(command -v node || echo MISSING) ($(node -v 2>/dev/null || echo 'no node'))"
+          echo "Host gzip: $(command -v gzip || echo MISSING)"
+          echo "Host tar:  $(command -v tar || echo MISSING)"
+          echo "Host dd:   $(command -v dd || echo MISSING)"
+          echo "Container pg_dump: $(docker compose $DC_FILES exec -T postgres sh -c 'command -v pg_dump || echo MISSING')"
+          echo "Container tar:     $(docker compose $DC_FILES exec -T app sh -c 'command -v tar || echo MISSING')"
+
           mkdir -p ./ci-backups-test
           chmod 700 ./ci-backups-test
 
