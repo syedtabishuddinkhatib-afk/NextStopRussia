@@ -10,11 +10,27 @@ set -euo pipefail
 MANIFEST="${1:?Provide path to backup-STAMP.sha256}"
 BACKUP_DIR="$(dirname "$MANIFEST")"
 
-if [[ -f .env ]]; then
-  set -a
-  source .env
-  set +a
-fi
+# Safely read key=value pairs from .env WITHOUT executing shell code (`source .env`
+# breaks on unquoted spaces like `INITIAL_ADMIN_NAME=CI Admin` -> exit 127).
+load_env_safe() {
+  local env_file="$1"
+  [[ -f "$env_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" == *=* ]] || continue
+    local key="${line%%=*}"
+    local val="${line#*=}"
+    key="$(echo "$key" | tr -d '[:space:]')"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    fi
+    export "${key}=${val}"
+  done < "$env_file"
+}
+
+load_env_safe ".env"
 
 if [[ -z "${BACKUP_PASSPHRASE:-}" ]]; then
   echo "ERROR: BACKUP_PASSPHRASE must be set in .env or environment."

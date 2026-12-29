@@ -98,9 +98,9 @@ jobs:
           APP_IMAGE=nextstoprussia-app:ci
           SESSION_SECRET=ci_session_secret_64_chars_long_replace_in_prod_000000000000000
           INITIAL_ADMIN_EMAIL=ci-admin@ci.invalid
-          INITIAL_ADMIN_NAME=CI Admin
-          INITIAL_ADMIN_PASSWORD=CiTestPassword1!
-          INITIAL_BRAND_NAME=NextStopRussia CI
+          INITIAL_ADMIN_NAME="CI Admin"
+          INITIAL_ADMIN_PASSWORD="CiTestPassword1!"
+          INITIAL_BRAND_NAME="NextStopRussia CI"
           SITE_DOMAIN=:80
           ACME_EMAIL=ci@ci.invalid
           APP_URL=http://localhost

@@ -11,11 +11,28 @@ BACKUP_DIR="${1:-./backups}"
 STAMP="$(date +%Y-%m-%d_%H-%M-%S)"
 mkdir -p "$BACKUP_DIR"
 
-if [[ -f .env ]]; then
-  set -a
-  source .env
-  set +a
-fi
+# Safely read key=value pairs from .env WITHOUT executing shell code (`source .env`
+# breaks on unquoted spaces like `INITIAL_ADMIN_NAME=CI Admin` -> exit 127).
+load_env_safe() {
+  local env_file="$1"
+  [[ -f "$env_file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" == *=* ]] || continue
+    local key="${line%%=*}"
+    local val="${line#*=}"
+    key="$(echo "$key" | tr -d '[:space:]')"
+    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    # Strip matching surrounding quotes
+    if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    fi
+    export "${key}=${val}"
+  done < "$env_file"
+}
+
+load_env_safe ".env"
 
 if [[ -z "${BACKUP_PASSPHRASE:-}" || "${BACKUP_PASSPHRASE}" == "REPLACE_WITH_STRONG_BACKUP_PASSPHRASE" ]]; then
   echo "ERROR: Set a strong BACKUP_PASSPHRASE (>=12 chars) in .env before running backup."
