@@ -34,6 +34,7 @@ yarn-error.log*
 .env*
 !.env.example
 !.env.production.example
+!.env.ci.example
 
 # database, local uploads, backups & build archives
 *.db

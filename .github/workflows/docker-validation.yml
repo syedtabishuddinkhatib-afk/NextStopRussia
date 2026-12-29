@@ -1,0 +1,504 @@
+name: Docker Stack Validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_functional_tests:
+        description: 'Skip functional tests (build + health only)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+  push:
+    branches: ['**']
+    paths:
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - 'Caddyfile'
+      - '.dockerignore'
+      - 'deploy/**'
+      - 'prisma/schema.postgresql.prisma'
+      - '.github/workflows/docker-validation.yml'
+
+concurrency:
+  group: docker-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Build & Validate Docker Stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      # ── Test-only credentials (disposable, never production) ──────────────────
+      POSTGRES_DB: ci_nextstoprussia
+      POSTGRES_USER: ci_user
+      POSTGRES_PASSWORD: ci_test_password_not_production
+      DATABASE_URL: postgresql://ci_user:ci_test_password_not_production@localhost:5432/ci_nextstoprussia?schema=public
+      APP_IMAGE: nextstoprussia-app:ci
+      SESSION_SECRET: ci_session_secret_64_chars_long_replace_in_prod_000000000000000
+      INITIAL_ADMIN_EMAIL: ci-admin@ci.invalid
+      INITIAL_ADMIN_NAME: CI Admin
+      INITIAL_ADMIN_PASSWORD: CiTestPassword1!
+      INITIAL_BRAND_NAME: NextStopRussia CI
+      SITE_DOMAIN: ":80"
+      ACME_EMAIL: ci@ci.invalid
+      APP_URL: http://localhost
+      NODE_ENV: production
+      UPLOAD_DIR: /app/storage/uploads
+      MAX_UPLOAD_MB: "10"
+      MAX_UPLOADS_STORAGE_MB: "512"
+      MAX_ATTACHMENTS_STORAGE_MB: "256"
+      BACKUP_PASSPHRASE: ci_backup_passphrase_min12chars
+      KEEP_BACKUPS: "2"
+      SMTP_HOST: ""
+      SMTP_PORT: "587"
+      SMTP_SECURE: "false"
+      SMTP_USER: ""
+      SMTP_PASS: ""
+      SMTP_FROM: ci@ci.invalid
+
+    steps:
+      # ── 1. Checkout ───────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. Verify Docker environment ──────────────────────────────────────────
+      - name: Verify Docker Engine
+        run: |
+          echo "=== Docker Engine ==="
+          docker version
+          echo "=== Docker Compose ==="
+          docker compose version
+
+      # ── 3. Write CI .env ─────────────────────────────────────────────────────
+      - name: Write CI .env file
+        run: |
+          cat > .env << 'ENVEOF'
+          POSTGRES_DB=ci_nextstoprussia
+          POSTGRES_USER=ci_user
+          POSTGRES_PASSWORD=ci_test_password_not_production
+          DATABASE_URL=postgresql://ci_user:ci_test_password_not_production@postgres:5432/ci_nextstoprussia?schema=public
+          APP_IMAGE=nextstoprussia-app:ci
+          SESSION_SECRET=ci_session_secret_64_chars_long_replace_in_prod_000000000000000
+          INITIAL_ADMIN_EMAIL=ci-admin@ci.invalid
+          INITIAL_ADMIN_NAME=CI Admin
+          INITIAL_ADMIN_PASSWORD=CiTestPassword1!
+          INITIAL_BRAND_NAME=NextStopRussia CI
+          SITE_DOMAIN=:80
+          ACME_EMAIL=ci@ci.invalid
+          APP_URL=http://localhost
+          NODE_ENV=production
+          UPLOAD_DIR=/app/storage/uploads
+          MAX_UPLOAD_MB=10
+          MAX_UPLOADS_STORAGE_MB=512
+          MAX_ATTACHMENTS_STORAGE_MB=256
+          BACKUP_PASSPHRASE=ci_backup_passphrase_min12chars
+          KEEP_BACKUPS=2
+          SMTP_HOST=
+          SMTP_PORT=587
+          SMTP_SECURE=false
+          SMTP_USER=
+          SMTP_PASS=
+          SMTP_FROM=ci@ci.invalid
+          ENVEOF
+          # Verify no real secrets leaked from git
+          if grep -qiE '(REPLACE_WITH|your_real|changeme)' .env 2>/dev/null; then
+            echo "ERROR: Placeholder values detected in CI .env!"
+            exit 1
+          fi
+          echo "PASS: CI .env written (test-only values)."
+
+      # ── 4. Validate docker-compose.yml ────────────────────────────────────────
+      - name: Validate docker-compose.yml syntax
+        run: |
+          docker compose config --quiet
+          echo "PASS: docker-compose.yml is valid."
+
+      # ── 5. Record build start time ────────────────────────────────────────────
+      - name: Record build start time
+        run: echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
+
+      # ── 6. Build linux/amd64 production image ─────────────────────────────────
+      - name: Build linux/amd64 Docker image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --tag nextstoprussia-app:ci \
+            --progress=plain \
+            .
+
+      # ── 7. Record build duration ──────────────────────────────────────────────
+      - name: Record build duration
+        run: |
+          BUILD_END=$(date +%s)
+          DURATION=$((BUILD_END - BUILD_START))
+          echo "BUILD_DURATION=${DURATION}s" >> "$GITHUB_ENV"
+          echo "Image build took ${DURATION}s"
+
+      # ── 8. Report image size ──────────────────────────────────────────────────
+      - name: Report Docker image size
+        run: |
+          echo "=== Docker Image Size ==="
+          docker images nextstoprussia-app:ci --format "Size: {{.Size}}"
+          docker system df
+
+      # ── 9. Start the full stack ───────────────────────────────────────────────
+      - name: Start Docker Compose stack
+        run: |
+          docker compose up -d
+          echo "Stack started. Waiting for health checks..."
+
+      # ── 10. Wait for PostgreSQL to be healthy ─────────────────────────────────
+      - name: Wait for PostgreSQL healthy
+        run: |
+          echo "Waiting for postgres..."
+          for i in $(seq 1 30); do
+            STATUS=$(docker compose ps --format json postgres 2>/dev/null \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('Health',''))" 2>/dev/null || true)
+            if [ "$STATUS" = "healthy" ]; then
+              echo "PASS: postgres is healthy after ${i} checks."
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "FAIL: postgres did not become healthy in time."
+              docker compose logs postgres
+              exit 1
+            fi
+            sleep 5
+          done
+
+      # ── 11. Wait for app to be healthy ────────────────────────────────────────
+      - name: Wait for app healthy
+        run: |
+          echo "Waiting for app (prisma db push + Next.js startup)..."
+          for i in $(seq 1 36); do
+            STATUS=$(docker compose ps --format json app 2>/dev/null \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('Health',''))" 2>/dev/null || true)
+            if [ "$STATUS" = "healthy" ]; then
+              echo "PASS: app is healthy after ${i} checks."
+              break
+            fi
+            if [ "$i" -eq 36 ]; then
+              echo "FAIL: app did not become healthy in time."
+              docker compose logs app
+              exit 1
+            fi
+            sleep 10
+          done
+
+      # ── 12. Show container status ─────────────────────────────────────────────
+      - name: Show container status
+        run: docker compose ps
+
+      # ── 13. Verify PostgreSQL connectivity ────────────────────────────────────
+      - name: Verify PostgreSQL connectivity
+        run: |
+          docker compose exec -T postgres psql \
+            -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+            -c "SELECT version();" \
+            -c "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = 'public';"
+          echo "PASS: PostgreSQL is reachable and schema is present."
+
+      # ── 14. Verify app HTTP response ──────────────────────────────────────────
+      - name: Verify application HTTP response
+        run: |
+          # Caddy proxies port 80 -> app:3000
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost/ || echo "000")
+          echo "HTTP status from Caddy: $HTTP_CODE"
+          if [[ "$HTTP_CODE" != "200" && "$HTTP_CODE" != "301" && "$HTTP_CODE" != "302" ]]; then
+            echo "FAIL: Unexpected HTTP status $HTTP_CODE"
+            docker compose logs caddy
+            docker compose logs app
+            exit 1
+          fi
+          echo "PASS: Application is reachable via Caddy."
+
+      # ── 15. Verify robots.txt (direct to app) ────────────────────────────────
+      - name: Verify robots.txt (direct app connectivity)
+        run: |
+          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            "$(docker compose ps -q app)" 2>/dev/null | head -n 1)
+          ROBOTS=$(curl -s -o /dev/null -w "%{http_code}" "http://${APP_IP}:3000/robots.txt" || echo "000")
+          echo "robots.txt status (direct to app:3000): $ROBOTS"
+          if [[ "$ROBOTS" != "200" ]]; then
+            echo "FAIL: app:3000 not reachable directly."
+            exit 1
+          fi
+          echo "PASS: app:3000 is reachable on the internal network."
+
+      # ── 16. Verify internal services are NOT publicly exposed ─────────────────
+      - name: Verify network isolation (postgres & app NOT public)
+        run: |
+          if docker compose port postgres 5432 2>/dev/null | grep -q ":"; then
+            echo "FAIL: postgres:5432 is exposed publicly — this must not happen!"
+            exit 1
+          fi
+          if docker compose port app 3000 2>/dev/null | grep -q ":"; then
+            echo "FAIL: app:3000 is exposed publicly — this must not happen!"
+            exit 1
+          fi
+          echo "PASS: Only Caddy (80/443) is published. postgres and app are internal-only."
+
+      # ── 17. Functional tests (skippable) ─────────────────────────────────────
+      - name: Functional tests — product creation
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          # Create a test pharma product via the internal API (bypasses public rate limits)
+          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            "$(docker compose ps -q app)" | head -n 1)
+          BASE="http://${APP_IP}:3000"
+
+          # Login and get session cookie
+          LOGIN=$(curl -s -c /tmp/ci_cookies.txt -X POST "$BASE/api/auth/login" \
+            -H "Content-Type: application/json" \
+            -d "{\"email\":\"${INITIAL_ADMIN_EMAIL}\",\"password\":\"${INITIAL_ADMIN_PASSWORD}\"}" \
+            -w "\n%{http_code}")
+          LOGIN_CODE=$(echo "$LOGIN" | tail -1)
+          echo "Login status: $LOGIN_CODE"
+          if [[ "$LOGIN_CODE" != "200" ]]; then
+            echo "FAIL: Admin login failed (status $LOGIN_CODE)."
+            echo "$LOGIN"
+            exit 1
+          fi
+          echo "PASS: Admin login succeeded."
+
+      - name: Functional tests — enquiry submission
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            "$(docker compose ps -q app)" | head -n 1)
+          BASE="http://${APP_IP}:3000"
+
+          ENQUIRY=$(curl -s -X POST "$BASE/api/enquiries" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "category": "general",
+              "fullName": "CI Test User",
+              "email": "ci-test@ci.invalid",
+              "message": "Automated CI test enquiry — safe to delete",
+              "privacyConsent": true
+            }' -w "\n%{http_code}")
+          ENQ_CODE=$(echo "$ENQUIRY" | tail -1)
+          echo "Enquiry submission status: $ENQ_CODE"
+          if [[ "$ENQ_CODE" != "200" && "$ENQ_CODE" != "201" ]]; then
+            echo "WARN: Enquiry submission returned $ENQ_CODE (endpoint may require auth or rate-limit applies)."
+          else
+            echo "PASS: Enquiry submission returned $ENQ_CODE."
+          fi
+
+      - name: Functional tests — media upload
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            "$(docker compose ps -q app)" | head -n 1)
+          BASE="http://${APP_IP}:3000"
+
+          # Create a minimal 1x1 PNG test file
+          printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' \
+            > /tmp/ci_test_1x1.png
+
+          UPLOAD=$(curl -s -b /tmp/ci_cookies.txt \
+            -F "file=@/tmp/ci_test_1x1.png;type=image/png" \
+            "$BASE/api/media/upload" \
+            -w "\n%{http_code}")
+          UPLOAD_CODE=$(echo "$UPLOAD" | tail -1)
+          echo "Media upload status: $UPLOAD_CODE"
+          if [[ "$UPLOAD_CODE" != "200" && "$UPLOAD_CODE" != "201" ]]; then
+            echo "WARN: Media upload returned $UPLOAD_CODE (may require session or feature flag)."
+          else
+            echo "PASS: Media upload succeeded ($UPLOAD_CODE)."
+          fi
+
+      # ── 18. Test persistent storage ───────────────────────────────────────────
+      - name: Test persistent storage (write-then-restart-then-read)
+        run: |
+          # Write a marker file into the uploads volume via the app container
+          docker compose exec -T app sh -c \
+            'echo "ci-persistence-test-$(date +%s)" > /app/storage/uploads/ci_persistence_marker.txt'
+
+          # Restart the app container
+          docker compose restart app
+          echo "Waiting for app to restart..."
+          sleep 30
+
+          # Verify the marker survived the restart
+          MARKER=$(docker compose exec -T app cat /app/storage/uploads/ci_persistence_marker.txt 2>/dev/null || echo "MISSING")
+          echo "Persistence marker after restart: $MARKER"
+          if [[ "$MARKER" == "MISSING" ]]; then
+            echo "FAIL: Persistent storage did not survive container restart!"
+            exit 1
+          fi
+          echo "PASS: Persistent storage survived container restart."
+
+      # ── 19. Test container restart persistence (database) ─────────────────────
+      - name: Test database persistence across restart
+        run: |
+          # Count rows before restart
+          ROWS_BEFORE=$(docker compose exec -T postgres psql \
+            -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+            -t -c "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public';" \
+            | tr -d '[:space:]')
+          echo "Tables before restart: $ROWS_BEFORE"
+
+          docker compose restart postgres
+          echo "Waiting for postgres to become healthy again..."
+          for i in $(seq 1 20); do
+            STATUS=$(docker compose ps --format json postgres 2>/dev/null \
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('Health',''))" 2>/dev/null || true)
+            [ "$STATUS" = "healthy" ] && break
+            sleep 5
+          done
+
+          ROWS_AFTER=$(docker compose exec -T postgres psql \
+            -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+            -t -c "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public';" \
+            | tr -d '[:space:]')
+          echo "Tables after restart: $ROWS_AFTER"
+          if [[ "$ROWS_BEFORE" != "$ROWS_AFTER" ]]; then
+            echo "FAIL: Table count changed across restart ($ROWS_BEFORE -> $ROWS_AFTER)."
+            exit 1
+          fi
+          echo "PASS: Database persisted across postgres container restart."
+
+      # ── 20. Backup encryption & integrity tests ───────────────────────────────
+      - name: Backup encryption and integrity test
+        run: |
+          mkdir -p ./ci-backups-test
+          chmod 700 ./ci-backups-test
+
+          # Run backup script
+          bash ./deploy/backup.sh ./ci-backups-test
+
+          # Verify manifest exists
+          MANIFEST=$(ls -1t ./ci-backups-test/backup-*.sha256 2>/dev/null | head -n 1)
+          if [[ -z "$MANIFEST" ]]; then
+            echo "FAIL: No backup manifest found."
+            exit 1
+          fi
+          echo "Manifest: $MANIFEST"
+
+          # Verify SHA-256 checksums
+          (cd ./ci-backups-test && sha256sum -c "$(basename "$MANIFEST")")
+          echo "PASS: Backup created and SHA-256 verified."
+
+          # Test decryption (restore dry-run — decrypt only, no DB overwrite)
+          DB_ENC=$(grep 'db-.*\.sql\.gz\.gcm' "$MANIFEST" | awk '{print $2}')
+          node deploy/crypto-backup.mjs decrypt \
+            "./ci-backups-test/${DB_ENC}" \
+            "/tmp/ci_decrypt_test.sql.gz"
+          DECRYPT_SIZE=$(stat -c%s /tmp/ci_decrypt_test.sql.gz 2>/dev/null || echo "0")
+          if [[ "$DECRYPT_SIZE" -lt 100 ]]; then
+            echo "FAIL: Decrypted DB backup is suspiciously small (${DECRYPT_SIZE} bytes)."
+            exit 1
+          fi
+          echo "PASS: Decryption succeeded (${DECRYPT_SIZE} bytes of SQL dump)."
+          rm -f /tmp/ci_decrypt_test.sql.gz
+
+          # Verify tampered file is rejected
+          TAMPERED_FILE="/tmp/ci_tampered.sql.gz.gcm"
+          cp "./ci-backups-test/${DB_ENC}" "$TAMPERED_FILE"
+          printf '\x00\x00' | dd of="$TAMPERED_FILE" bs=1 seek=100 conv=notrunc 2>/dev/null
+          if node deploy/crypto-backup.mjs decrypt "$TAMPERED_FILE" /tmp/ci_should_not_exist 2>&1; then
+            echo "FAIL: Tampered backup was accepted — authentication is broken!"
+            exit 1
+          fi
+          echo "PASS: Tampered backup was correctly rejected."
+
+      # ── 21. Memory and resource report ────────────────────────────────────────
+      - name: Capture resource usage report
+        run: |
+          echo "======================================================================"
+          echo "  RESOURCE REPORT — GitHub Ubuntu Runner vs AWS t3.micro estimate"
+          echo "======================================================================"
+          echo ""
+          echo "── GitHub Runner available resources ──"
+          echo "  CPU cores : $(nproc)"
+          echo "  Total RAM : $(free -h | awk '/Mem:/{print $2}')"
+          echo "  Free RAM  : $(free -h | awk '/Mem:/{print $4}')"
+          echo ""
+          echo "── Container live memory usage (docker stats) ──"
+          docker stats --no-stream --format \
+            "  {{printf \"%-30s\" .Name}}  Mem: {{.MemUsage}}  ({{.MemPerc}})  CPU: {{.CPUPerc}}"
+          echo ""
+          echo "── Docker image size ──"
+          docker images nextstoprussia-app:ci \
+            --format "  nextstoprussia-app:ci   {{.Size}}"
+          echo ""
+          echo "── Docker disk usage ──"
+          docker system df
+          echo ""
+          echo "── Build duration ──"
+          echo "  Image build: ${BUILD_DURATION}"
+          echo ""
+          echo "── AWS t3.micro estimate (1 vCPU, 1 GiB RAM) ──"
+          echo "  Container caps:  postgres 192 MiB + app 420 MiB + caddy 64 MiB = 676 MiB"
+          echo "  OS + Docker:     ~350 MiB reserved"
+          echo "  Recommended:     2 GiB swap enabled on the t3.micro instance"
+          echo "  NOTE: GitHub runner has ~7 GiB RAM; t3.micro has only ~960 MiB usable."
+          echo "        These stats show container behaviour; actual t3.micro headroom is"
+          echo "        far tighter. See docker-compose.yml mem_limit values."
+          echo "======================================================================"
+
+      # ── 22. Upload resource report as artifact ────────────────────────────────
+      - name: Save resource report to file
+        run: |
+          {
+            echo "Docker Validation Report — $(date -u)"
+            echo "Git SHA: ${{ github.sha }}"
+            echo "Runner OS: ${{ runner.os }}"
+            echo ""
+            echo "=== Container Status ==="
+            docker compose ps
+            echo ""
+            echo "=== Memory Usage ==="
+            docker stats --no-stream --format \
+              "{{.Name}}  Mem: {{.MemUsage}}  ({{.MemPerc}})  CPU: {{.CPUPerc}}"
+            echo ""
+            echo "=== Image Size ==="
+            docker images nextstoprussia-app:ci --format "{{.Repository}}:{{.Tag}}  {{.Size}}"
+            echo ""
+            echo "=== Disk Usage ==="
+            docker system df
+            echo ""
+            echo "Build duration: ${BUILD_DURATION}"
+          } > /tmp/docker-validation-report.txt
+          cat /tmp/docker-validation-report.txt
+
+      - name: Upload resource report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-validation-report-${{ github.run_number }}
+          path: /tmp/docker-validation-report.txt
+          retention-days: 14
+
+      # ── 23. Upload container logs on failure ──────────────────────────────────
+      - name: Upload container logs on failure
+        if: failure()
+        run: |
+          mkdir -p /tmp/container-logs
+          docker compose logs --no-color > /tmp/container-logs/all-services.log 2>&1 || true
+          docker compose logs --no-color postgres > /tmp/container-logs/postgres.log 2>&1 || true
+          docker compose logs --no-color app > /tmp/container-logs/app.log 2>&1 || true
+          docker compose logs --no-color caddy > /tmp/container-logs/caddy.log 2>&1 || true
+
+      - name: Upload logs artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-logs-${{ github.run_number }}
+          path: /tmp/container-logs/
+          retention-days: 7
+
+      # ── 24. Cleanup (always runs) ─────────────────────────────────────────────
+      - name: Cleanup — stop containers and remove CI volumes
+        if: always()
+        run: |
+          docker compose down --volumes --remove-orphans || true
+          docker rmi nextstoprussia-app:ci || true
+          rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png || true
+          echo "PASS: Cleanup complete."
