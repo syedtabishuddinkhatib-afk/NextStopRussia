@@ -33,9 +33,10 @@ jobs:
     timeout-minutes: 45
 
     env:
-      # Use CI port override for every docker compose call in this job.
-      # GitHub runners block port 443; the override maps Caddy to 8080:80 only.
-      COMPOSE_FILE: docker-compose.yml:.github/docker-compose.ci-override.yml
+      # Explicit Compose file list used in every docker compose call in this job.
+      # Using -f flags (not COMPOSE_FILE) makes the merge order unambiguous and
+      # prevents any step from accidentally running the production config alone.
+      DC_FILES: "-f docker-compose.yml -f .github/docker-compose.ci-override.yml"
 
       # ── Test-only credentials (disposable, never production) ──────────────────
       POSTGRES_DB: ci_nextstoprussia
@@ -119,7 +120,7 @@ jobs:
       # ── 4. Validate docker-compose.yml ────────────────────────────────────────
       - name: Validate docker-compose.yml syntax
         run: |
-          docker compose config --quiet
+          docker compose $DC_FILES config --quiet
           echo "PASS: docker-compose.yml is valid."
 
       # ── 5. Record build start time ────────────────────────────────────────────
@@ -150,12 +151,56 @@ jobs:
           docker images nextstoprussia-app:ci --format "Size: {{.Size}}"
           docker system df
 
-      # ── 9. Start the full stack ───────────────────────────────────────────────
+      # ── 9. Assert resolved Caddy port mappings before startup ───────────────
+      - name: Assert CI Compose port mappings (pre-start)
+        run: |
+          # Generate fully-resolved Compose config in JSON and inspect Caddy ports.
+          # This catches port merge failures BEFORE docker compose up attempts to bind.
+          #
+          # Expected (CI):   8080:80 and 8443:443 — no 80:80, no 443:443
+          # Failure mode:    if !reset did not work, production ports survive the merge
+          #                  and 443:443 would appear here, causing startup to fail.
+
+          RESOLVED=$(docker compose $DC_FILES config --format json)
+
+          # Extract all published host ports for the caddy service
+          PORTS=$(echo "$RESOLVED" | jq -r '
+            .services.caddy.ports[]? |
+            "\(.published // ""):\(.target // "")"
+          ' | sort)
+
+          echo "Resolved Caddy ports:"
+          echo "$PORTS"
+
+          # Assert required CI ports are present
+          if ! echo "$PORTS" | grep -q "^8080:80$"; then
+            echo "FAIL: 8080:80 is missing from resolved Caddy config."
+            exit 1
+          fi
+          if ! echo "$PORTS" | grep -q "^8443:443$"; then
+            echo "FAIL: 8443:443 is missing from resolved Caddy config."
+            exit 1
+          fi
+
+          # Assert production ports are absent
+          if echo "$PORTS" | grep -q "^80:80$"; then
+            echo "FAIL: production 80:80 survived the port merge — !reset did not apply."
+            exit 1
+          fi
+          if echo "$PORTS" | grep -q "^443:443$"; then
+            echo "FAIL: production 443:443 survived the port merge — runner will fail to bind it."
+            exit 1
+          fi
+
+          echo "PASS: Caddy port mappings are correct for CI (8080:80, 8443:443 only)."
+
+      # ── 9b. Start the full stack ──────────────────────────────────────────────
       - name: Start Docker Compose stack
         run: |
-          # COMPOSE_FILE env var (set above) loads the CI port override automatically.
-          # Caddy is mapped to 8080:80 only — port 443 is not bound (runner blocks it).
-          docker compose up -d
+          # Explicit -f flags (via DC_FILES) load both the base and CI override.
+          # The override uses !reset on ports so production 80:80 / 443:443 are
+          # cleared before 8080:80 / 8443:443 are applied.
+          docker compose $DC_FILES up -d
           echo "Stack started. Waiting for health checks..."
 
       # ── 10. Wait for PostgreSQL to be healthy ─────────────────────────────────
@@ -163,7 +208,7 @@ jobs:
         run: |
           echo "Waiting for postgres..."
           for i in $(seq 1 30); do
-            STATUS=$(docker compose ps --format json postgres 2>/dev/null \
+            STATUS=$(docker compose $DC_FILES ps --format json postgres 2>/dev/null \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('Health',''))" 2>/dev/null || true)
             if [ "$STATUS" = "healthy" ]; then
               echo "PASS: postgres is healthy after ${i} checks."
@@ -171,7 +216,7 @@ jobs:
             fi
             if [ "$i" -eq 30 ]; then
               echo "FAIL: postgres did not become healthy in time."
-              docker compose logs postgres
+              docker compose $DC_FILES logs postgres
               exit 1
             fi
             sleep 5
@@ -182,7 +227,7 @@ jobs:
         run: |
           echo "Waiting for app (prisma db push + Next.js startup)..."
           for i in $(seq 1 36); do
-            STATUS=$(docker compose ps --format json app 2>/dev/null \
+            STATUS=$(docker compose $DC_FILES ps --format json app 2>/dev/null \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('Health',''))" 2>/dev/null || true)
             if [ "$STATUS" = "healthy" ]; then
               echo "PASS: app is healthy after ${i} checks."
@@ -190,7 +235,7 @@ jobs:
             fi
             if [ "$i" -eq 36 ]; then
               echo "FAIL: app did not become healthy in time."
-              docker compose logs app
+              docker compose $DC_FILES logs app
               exit 1
             fi
             sleep 10
@@ -198,7 +243,7 @@ jobs:
 
       # ── 12. Show container status ─────────────────────────────────────────────
       - name: Show container status
-        run: docker compose ps
+        run: docker compose $DC_FILES ps
 
       # ── 12a. Register CI hostname ─────────────────────────────────────────────
       - name: Register CI hostname in /etc/hosts
@@ -212,7 +257,7 @@ jobs:
       # ── 13. Verify PostgreSQL connectivity ────────────────────────────────────
       - name: Verify PostgreSQL connectivity
         run: |
-          docker compose exec -T postgres psql \
+          docker compose $DC_FILES exec -T postgres psql \
             -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
             -c "SELECT version();" \
             -c "SELECT COUNT(*) AS table_count FROM information_schema.tables WHERE table_schema = 'public';"
@@ -262,16 +307,16 @@ jobs:
             echo "HTTPS status from Caddy on :8443: $HTTPS_CODE"
             if [[ "$HTTPS_CODE" != "200" && "$HTTPS_CODE" != "301" && "$HTTPS_CODE" != "302" ]]; then
               echo "FAIL: HTTPS check returned unexpected status $HTTPS_CODE"
-              docker compose logs caddy
-              docker compose logs app
+              docker compose $DC_FILES logs caddy
+              docker compose $DC_FILES logs app
               exit 1
             fi
             echo "PASS: HTTPS reachable via Caddy on port 8443 ($HTTPS_CODE)."
 
           else
             echo "FAIL: Unexpected HTTP status $HTTP_CODE"
-            docker compose logs caddy
-            docker compose logs app
+            docker compose $DC_FILES logs caddy
+            docker compose $DC_FILES logs app
             exit 1
           fi
 
@@ -279,7 +324,7 @@ jobs:
       - name: Verify robots.txt (direct app connectivity)
         run: |
           APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-            "$(docker compose ps -q app)" 2>/dev/null | head -n 1)
+            "$(docker compose $DC_FILES ps -q app)" 2>/dev/null | head -n 1)
           ROBOTS=$(curl -s -o /dev/null -w "%{http_code}" "http://${APP_IP}:3000/robots.txt" || echo "000")
           echo "robots.txt status (direct to app:3000): $ROBOTS"
           if [[ "$ROBOTS" != "200" ]]; then
@@ -304,7 +349,7 @@ jobs:
             local PORT="$2"
             local CONTAINER_ID
 
-            CONTAINER_ID=$(docker compose ps -q "$SERVICE") || {
+            CONTAINER_ID=$(docker compose $DC_FILES ps -q "$SERVICE") || {
               echo "FAIL: could not get container ID for $SERVICE"
               return 1
             }
@@ -372,7 +417,7 @@ jobs:
           # because this is a fresh disposable CI database.
           # DATABASE_URL in .env points to the CI postgres container only.
           echo "Running database seed (idempotent)..."
-          docker compose exec -T app sh -c '
+          docker compose $DC_FILES exec -T app sh -c '
             cd /app
             npx tsx prisma/seed.ts
           '
@@ -387,7 +432,7 @@ jobs:
           # for any admin API call when this flag is set, blocking all functional tests.
           # This CI-only SQL update clears it for the disposable CI admin ONLY.
           # It has no effect on production because this database is ephemeral.
-          docker compose exec -T postgres psql \
+          docker compose $DC_FILES exec -T postgres psql \
             -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
             -c "UPDATE \"User\" SET \"mustChangePassword\" = false WHERE email = '${INITIAL_ADMIN_EMAIL}';"
           echo "PASS: mustChangePassword cleared for CI admin."
@@ -398,7 +443,7 @@ jobs:
         run: |
           # Confirm the admin row is present before attempting login.
           # Email is printed; password is NEVER logged.
-          ADMIN_ROW=$(docker compose exec -T postgres psql \
+          ADMIN_ROW=$(docker compose $DC_FILES exec -T postgres psql \
             -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
             -t -c "SELECT email FROM \"User\" WHERE email = '${INITIAL_ADMIN_EMAIL}' AND \"mustChangePassword\" = false LIMIT 1;" \
             | tr -d '[:space:]')
@@ -431,7 +476,7 @@ jobs:
             fi
             if [[ "$i" -eq 12 ]]; then
               echo "FAIL: Caddy HTTPS did not become ready."
-              docker compose logs caddy
+              docker compose $DC_FILES logs caddy
               exit 1
             fi
             sleep 5
@@ -660,16 +705,16 @@ jobs:
       - name: Test persistent storage (write-then-restart-then-read)
         run: |
           # Write a marker file into the uploads volume via the app container
-          docker compose exec -T app sh -c \
+          docker compose $DC_FILES exec -T app sh -c \
             'echo "ci-persistence-test-$(date +%s)" > /app/storage/uploads/ci_persistence_marker.txt'
 
           # Restart the app container
-          docker compose restart app
+          docker compose $DC_FILES restart app
           echo "Waiting for app to restart..."
           sleep 30
 
           # Verify the marker survived the restart
-          MARKER=$(docker compose exec -T app cat /app/storage/uploads/ci_persistence_marker.txt 2>/dev/null || echo "MISSING")
+          MARKER=$(docker compose $DC_FILES exec -T app cat /app/storage/uploads/ci_persistence_marker.txt 2>/dev/null || echo "MISSING")
           echo "Persistence marker after restart: $MARKER"
           if [[ "$MARKER" == "MISSING" ]]; then
             echo "FAIL: Persistent storage did not survive container restart!"
@@ -681,22 +726,22 @@ jobs:
       - name: Test database persistence across restart
         run: |
           # Count rows before restart
-          ROWS_BEFORE=$(docker compose exec -T postgres psql \
+          ROWS_BEFORE=$(docker compose $DC_FILES exec -T postgres psql \
             -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
             -t -c "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public';" \
             | tr -d '[:space:]')
           echo "Tables before restart: $ROWS_BEFORE"
 
-          docker compose restart postgres
+          docker compose $DC_FILES restart postgres
           echo "Waiting for postgres to become healthy again..."
           for i in $(seq 1 20); do
-            STATUS=$(docker compose ps --format json postgres 2>/dev/null \
+            STATUS=$(docker compose $DC_FILES ps --format json postgres 2>/dev/null \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('Health',''))" 2>/dev/null || true)
             [ "$STATUS" = "healthy" ] && break
             sleep 5
           done
 
-          ROWS_AFTER=$(docker compose exec -T postgres psql \
+          ROWS_AFTER=$(docker compose $DC_FILES exec -T postgres psql \
             -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
             -t -c "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public';" \
             | tr -d '[:space:]')
@@ -795,7 +840,7 @@ jobs:
             echo "Runner OS: ${{ runner.os }}"
             echo ""
             echo "=== Container Status ==="
-            docker compose ps
+            docker compose $DC_FILES ps
             echo ""
             echo "=== Memory Usage ==="
             docker stats --no-stream --format \
@@ -824,10 +869,10 @@ jobs:
         if: failure()
         run: |
           mkdir -p /tmp/container-logs
-          docker compose logs --no-color > /tmp/container-logs/all-services.log 2>&1 || true
-          docker compose logs --no-color postgres > /tmp/container-logs/postgres.log 2>&1 || true
-          docker compose logs --no-color app > /tmp/container-logs/app.log 2>&1 || true
-          docker compose logs --no-color caddy > /tmp/container-logs/caddy.log 2>&1 || true
+          docker compose $DC_FILES logs --no-color > /tmp/container-logs/all-services.log 2>&1 || true
+          docker compose $DC_FILES logs --no-color postgres > /tmp/container-logs/postgres.log 2>&1 || true
+          docker compose $DC_FILES logs --no-color app > /tmp/container-logs/app.log 2>&1 || true
+          docker compose $DC_FILES logs --no-color caddy > /tmp/container-logs/caddy.log 2>&1 || true
 
       - name: Upload logs artifact
         if: failure()
@@ -841,7 +886,7 @@ jobs:
       - name: Cleanup — stop containers and remove CI volumes
         if: always()
         run: |
-          docker compose down --volumes --remove-orphans || true
+          docker compose $DC_FILES down --volumes --remove-orphans || true
           docker rmi nextstoprussia-app:ci || true
           rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png /tmp/ci_enquiries_export.csv || true
           echo "PASS: Cleanup complete."

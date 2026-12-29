@@ -1,24 +1,22 @@
-# CI-only Compose override — applied automatically via COMPOSE_FILE env var.
+# CI-only Compose override — loaded explicitly with -f in every docker compose call.
 #
-# Changes from production:
+# WHY !reset on ports:
+# Docker Compose v2 merges port sequences by APPENDING, not replacing.
+# Without !reset, the production 80:80 and 443:443 bindings survive in the
+# merged config and Caddy tries to bind all four ports, causing:
+#   "failed to bind host port 0.0.0.0:443/tcp: address already in use"
+# !reset clears the production list first; only the CI ports below are bound.
+# Requires Docker Compose >= 2.24.4 (ubuntu-latest ships a compatible version).
 #
-# 1. Port bindings: GitHub runners block port 443. Replace 80:80 / 443:443
-#    with 8080:80 (HTTP, kept for health probes) and 8443:443 (HTTPS, used
-#    for authenticated API tests so the Secure cookie flag is honoured).
-#
-# 2. Caddyfile: mount .github/Caddyfile.ci instead of ./Caddyfile.
-#    The CI Caddyfile uses `tls internal` (Caddy's own CA) for the hostname
-#    ci.nextstoprussia.test, avoiding Let's Encrypt and real domain requirements.
-#
-# 3. SITE_DOMAIN: set to the CI test hostname so Caddy binds on that name.
-#
-# 4. GOMEMLIMIT: inherited from production value (48 MiB).
+# CI port strategy:
+#   8080:80  — HTTP, used for the redirect probe (expects 308 -> HTTPS)
+#   8443:443 — HTTPS with Caddy internal CA, used for all authenticated curl calls
 #
 # This file is NOT used in production.
 
 services:
   caddy:
-    ports:
+    ports: !reset
       - "8080:80"
       - "8443:443"
     environment:
