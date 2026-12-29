@@ -1,12 +1,18 @@
 # CI-only Compose override — loaded explicitly with -f in every docker compose call.
 #
-# WHY !reset on ports:
+# WHY !override on ports:
 # Docker Compose v2 merges port sequences by APPENDING, not replacing.
-# Without !reset, the production 80:80 and 443:443 bindings survive in the
-# merged config and Caddy tries to bind all four ports, causing:
+# Without a merge tag, the production 80:80 and 443:443 bindings survive and
+# Caddy tries to bind all four ports, causing:
 #   "failed to bind host port 0.0.0.0:443/tcp: address already in use"
-# !reset clears the production list first; only the CI ports below are bound.
-# Requires Docker Compose >= 2.24.4 (ubuntu-latest ships a compatible version).
+#
+# !reset clears the list AND discards the values that follow — it replaces with
+# an empty sequence, not with the new values.  Result: empty ports list.
+#
+# !override replaces the entire inherited sequence with the values below.
+# This is the correct tag for a full sequence replacement.
+# Requires Docker Compose >= 2.24.4 (ubuntu-latest ships a compatible version;
+# a version check + upgrade step runs before the assertion step in the workflow).
 #
 # CI port strategy:
 #   8080:80  — HTTP, used for the redirect probe (expects 308 -> HTTPS)
@@ -16,7 +22,7 @@
 
 services:
   caddy:
-    ports: !reset
+    ports: !override
       - "8080:80"
       - "8443:443"
     environment:

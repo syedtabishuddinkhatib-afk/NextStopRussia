@@ -20,6 +20,8 @@ on:
       - '.dockerignore'
       - 'deploy/**'
       - 'prisma/schema.postgresql.prisma'
+      - '.github/docker-compose.ci-override.yml'
+      - '.github/Caddyfile.ci'
       - '.github/workflows/docker-validation.yml'
 
 concurrency:
@@ -117,7 +119,41 @@ jobs:
           fi
           echo "PASS: CI .env written (test-only values)."
 
-      # ── 4. Validate docker-compose.yml ────────────────────────────────────────
+      # ── 4. Ensure Docker Compose >= 2.24.4 for !override tag support ─────────
+      - name: Ensure Docker Compose >= 2.24.4
+        run: |
+          # The CI override uses `ports: !override` to replace (not append) the
+          # production port list. !override requires Compose >= 2.24.4.
+          COMPOSE_VERSION=$(docker compose version --short 2>/dev/null || echo "0.0.0")
+          echo "Installed Docker Compose: $COMPOSE_VERSION"
+
+          meets_minimum() {
+            local IFS=.
+            local v=($1) min=(2 24 4)
+            for i in 0 1 2; do
+              local part=${v[$i]:-0}
+              if (( part > min[i] )); then return 0; fi
+              if (( part < min[i] )); then return 1; fi
+            done
+            return 0
+          }
+
+          if meets_minimum "$COMPOSE_VERSION"; then
+            echo "PASS: Docker Compose $COMPOSE_VERSION supports !override."
+          else
+            echo "Docker Compose $COMPOSE_VERSION is below 2.24.4 — upgrading..."
+            curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+              | sudo gpg --dearmor -o /usr/share/keyrings/docker-archive-keyring.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker-archive-keyring.gpg] \
+              https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+              | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y docker-compose-plugin
+            NEW_VERSION=$(docker compose version --short 2>/dev/null || echo "unknown")
+            echo "Upgraded to Docker Compose: $NEW_VERSION"
+          fi
+
+      # ── 4b. Validate docker-compose.yml ───────────────────────────────────────
       - name: Validate docker-compose.yml syntax
         run: |
           docker compose $DC_FILES config --quiet
@@ -184,7 +220,7 @@ jobs:
 
           # Assert production ports are absent
           if echo "$PORTS" | grep -q "^80:80$"; then
-            echo "FAIL: production 80:80 survived the port merge — !reset did not apply."
+            echo "FAIL: production 80:80 survived the port merge — !override did not apply."
             exit 1
           fi
           if echo "$PORTS" | grep -q "^443:443$"; then
@@ -198,9 +234,9 @@ jobs:
       - name: Start Docker Compose stack
         run: |
           # Explicit -f flags (via DC_FILES) load both the base and CI override.
-          # The override uses !reset on ports so production 80:80 / 443:443 are
-          # cleared before 8080:80 / 8443:443 are applied.
-          docker compose $DC_FILES up -d
+          # The override uses !override on ports so production 80:80 / 443:443 are
+          # replaced with 8080:80 / 8443:443.
+          docker compose $DC_FILES up -d --no-build
           echo "Stack started. Waiting for health checks..."
 
       # ── 10. Wait for PostgreSQL to be healthy ─────────────────────────────────
@@ -562,29 +598,63 @@ jobs:
         run: |
           COOKIE_JAR="/tmp/ci_cookies.txt"
 
-          # Admin product detail (by ID, if captured)
+          # /api/admin/products/[id] only implements PATCH and DELETE (no GET — 405).
+          # Verify the product via the list endpoint instead: search for the CI slug
+          # and confirm the returned record matches what was created.
+          LIST_BODY=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+            "${CI_BASE}/api/admin/products?domain=pharma")
+          FOUND_NAME=$(echo "$LIST_BODY" | python3 -c "import sys,json; items=json.load(sys.stdin).get('items',[]); print(next((i.get('name','') for i in items if i.get('slug')=='ci-test-paracetamol'),''))" 2>/dev/null || echo "")
+          echo "Product name from list: '$FOUND_NAME'"
+          if [[ "$FOUND_NAME" != "CI Test Paracetamol Tablet" ]]; then
+            echo "FAIL: CI product not found in listing or name does not match."
+            exit 1
+          fi
+          echo "PASS: Product found in admin listing with correct name."
+
+          # Test product editing via PATCH (this is the supported single-item endpoint)
           if [[ -n "$CI_PRODUCT_ID" ]]; then
-            DETAIL_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
-              -o /dev/null -w "%{http_code}" \
-              "${CI_BASE}/api/admin/products/${CI_PRODUCT_ID}")
-            echo "Admin product detail status: $DETAIL_CODE"
-            if [[ "$DETAIL_CODE" != "200" ]]; then
-              echo "FAIL: Admin product detail failed ($DETAIL_CODE)."
+            PATCH_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+              -X PATCH "${CI_BASE}/api/admin/products/${CI_PRODUCT_ID}" \
+              -H "Content-Type: application/json" \
+              -d '{"shortDescription":"Updated by CI workflow test"}' \
+              -o /dev/null -w "%{http_code}")
+            echo "Product PATCH status: $PATCH_CODE"
+            if [[ "$PATCH_CODE" != "200" ]]; then
+              echo "FAIL: Product PATCH failed ($PATCH_CODE)."
               exit 1
             fi
-            echo "PASS: Admin product detail returned $DETAIL_CODE."
-          else
-            echo "SKIP: Product ID not captured — skipping detail check."
+            echo "PASS: Product PATCH (edit) succeeded."
           fi
 
-          # Public pharma page via HTTPS
+          # Verify updated data appears in the list
+          UPDATED_DESC=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+            "${CI_BASE}/api/admin/products?domain=pharma" \
+            | python3 -c "import sys,json; items=json.load(sys.stdin).get('items',[]); print(next((i.get('shortDescription','') for i in items if i.get('slug')=='ci-test-paracetamol'),''))" 2>/dev/null || echo "")
+          echo "Updated shortDescription: '$UPDATED_DESC'"
+          if [[ "$UPDATED_DESC" != "Updated by CI workflow test" ]]; then
+            echo "FAIL: Updated description not reflected in admin listing."
+            exit 1
+          fi
+          echo "PASS: Updated product data visible in admin listing."
+
+          # Public product detail page at /pharmaceutical-business/products/[slug]
           PUBLIC_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
-            "${CI_BASE}/pharma")
-          echo "Public pharma page status: $PUBLIC_CODE"
+            "${CI_BASE}/pharmaceutical-business/products/ci-test-paracetamol")
+          echo "Public product detail page status: $PUBLIC_CODE"
           if [[ "$PUBLIC_CODE" != "200" && "$PUBLIC_CODE" != "301" && "$PUBLIC_CODE" != "302" ]]; then
-            echo "WARN: Public pharma page returned $PUBLIC_CODE (may not be implemented yet)."
+            echo "WARN: Public product detail returned $PUBLIC_CODE (product may need published status)."
           else
-            echo "PASS: Public pharma page returned $PUBLIC_CODE."
+            echo "PASS: Public product detail page returned $PUBLIC_CODE."
+          fi
+
+          # Public pharma listing page
+          PHARMA_LIST_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
+            "${CI_BASE}/pharmaceutical-business/products")
+          echo "Public pharma products page status: $PHARMA_LIST_CODE"
+          if [[ "$PHARMA_LIST_CODE" != "200" && "$PHARMA_LIST_CODE" != "301" && "$PHARMA_LIST_CODE" != "302" ]]; then
+            echo "WARN: Public pharma products page returned $PHARMA_LIST_CODE."
+          else
+            echo "PASS: Public pharma products page returned $PHARMA_LIST_CODE."
           fi
 
       - name: Functional tests — enquiry submission & admin management
@@ -611,8 +681,12 @@ jobs:
             echo "$ENQ_BODY"
             exit 1
           fi
-          ENQ_ID=$(echo "$ENQ_BODY" | python3 -c "import sys,json; print(json.load(sys.stdin).get('enquiry',{}).get('id',''))" 2>/dev/null || echo "")
+          ENQ_ID=$(echo "$ENQ_BODY" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || echo "")
           echo "Created enquiry ID: $ENQ_ID"
+          if [[ -z "$ENQ_ID" ]]; then
+            echo "FAIL: Enquiry response missing id: $ENQ_BODY"
+            exit 1
+          fi
           echo "PASS: Enquiry submitted ($ENQ_CODE)."
 
           # Admin: list enquiries
@@ -668,9 +742,9 @@ jobs:
         run: |
           COOKIE_JAR="/tmp/ci_cookies.txt"
 
-          # Create a minimal valid 1x1 PNG
-          printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' \
-            > /tmp/ci_test_1x1.png
+          # Create a valid 1x1 PNG (verified CRC for sharp/libpng)
+          echo "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" \
+            | base64 -d > /tmp/ci_test_1x1.png
 
           UPLOAD_RESP=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
             -F "file=@/tmp/ci_test_1x1.png;type=image/png" \
@@ -679,24 +753,37 @@ jobs:
           UPLOAD_CODE=$(echo "$UPLOAD_RESP" | tail -1)
           echo "Media upload status: $UPLOAD_CODE"
           if [[ "$UPLOAD_CODE" != "200" && "$UPLOAD_CODE" != "201" ]]; then
-            echo "WARN: Media upload returned $UPLOAD_CODE (may require additional config)."
+            echo "FAIL: Media upload returned $UPLOAD_CODE."
+            echo "$UPLOAD_RESP"
+            exit 1
           else
-            # Associate uploaded image with CI product if both IDs are known
-            MEDIA_ID=$(echo "$UPLOAD_RESP" | head -n -1 | \
-              python3 -c "import sys,json; print(json.load(sys.stdin).get('asset',{}).get('id',''))" 2>/dev/null || echo "")
-            echo "Uploaded media ID: $MEDIA_ID"
-            if [[ -n "$CI_PRODUCT_ID" && -n "$MEDIA_ID" ]]; then
+            # /api/admin/media returns { item: { id, url, mimeType, ... } }
+            UPLOAD_BODY=$(echo "$UPLOAD_RESP" | head -n -1)
+            MEDIA_URL=$(echo "$UPLOAD_BODY" | python3 -c "import sys,json; print(json.load(sys.stdin).get('item',{}).get('url',''))" 2>/dev/null || echo "")
+            MEDIA_MIME=$(echo "$UPLOAD_BODY" | python3 -c "import sys,json; print(json.load(sys.stdin).get('item',{}).get('mimeType',''))" 2>/dev/null || echo "")
+            echo "Uploaded media URL: $MEDIA_URL ($MEDIA_MIME)"
+            if [[ -z "$MEDIA_URL" || "$MEDIA_MIME" != "image/webp" ]]; then
+              echo "FAIL: Expected WebP media item url, got: $UPLOAD_BODY"
+              exit 1
+            fi
+            SERVED_CODE=$(curl -sk -o /dev/null -w "%{http_code}" "${CI_BASE}${MEDIA_URL}")
+            echo "Served WebP HTTP status: $SERVED_CODE"
+            if [[ "$SERVED_CODE" != "200" ]]; then
+              echo "FAIL: Uploaded WebP image not served at ${MEDIA_URL} ($SERVED_CODE)."
+              exit 1
+            fi
+            if [[ -n "$CI_PRODUCT_ID" ]]; then
               ASSOC_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
                 -X PATCH "${CI_BASE}/api/admin/products/${CI_PRODUCT_ID}" \
                 -H "Content-Type: application/json" \
-                -d "{\"coverImageUrl\":\"/api/admin/media/${MEDIA_ID}\"}" \
+                -d "{\"coverImageUrl\":\"${MEDIA_URL}\"}" \
                 -o /dev/null -w "%{http_code}")
               echo "Product image association status: $ASSOC_CODE"
               if [[ "$ASSOC_CODE" != "200" ]]; then
-                echo "WARN: Product image association returned $ASSOC_CODE."
-              else
-                echo "PASS: Product image associated."
+                echo "FAIL: Product image association returned $ASSOC_CODE."
+                exit 1
               fi
+              echo "PASS: Product image associated and served via Caddy."
             fi
             echo "PASS: Media upload succeeded ($UPLOAD_CODE)."
           fi
@@ -758,8 +845,8 @@ jobs:
           mkdir -p ./ci-backups-test
           chmod 700 ./ci-backups-test
 
-          # Run backup script
-          bash ./deploy/backup.sh ./ci-backups-test
+          # Run backup script with CI Compose file pair
+          COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/backup.sh ./ci-backups-test
 
           # Verify manifest exists
           MANIFEST=$(ls -1t ./ci-backups-test/backup-*.sha256 2>/dev/null | head -n 1)
@@ -773,28 +860,48 @@ jobs:
           (cd ./ci-backups-test && sha256sum -c "$(basename "$MANIFEST")")
           echo "PASS: Backup created and SHA-256 verified."
 
-          # Test decryption (restore dry-run — decrypt only, no DB overwrite)
+          # Test decryption of BOTH DB and storage archives
           DB_ENC=$(grep 'db-.*\.sql\.gz\.gcm' "$MANIFEST" | awk '{print $2}')
-          node deploy/crypto-backup.mjs decrypt \
-            "./ci-backups-test/${DB_ENC}" \
-            "/tmp/ci_decrypt_test.sql.gz"
+          STORAGE_ENC=$(grep 'storage-.*\.tar\.gz\.gcm' "$MANIFEST" | awk '{print $2}')
+
+          node deploy/crypto-backup.mjs decrypt "./ci-backups-test/${DB_ENC}" "/tmp/ci_decrypt_test.sql.gz"
+          gunzip -t /tmp/ci_decrypt_test.sql.gz
+          gunzip -c /tmp/ci_decrypt_test.sql.gz | grep -q "CREATE TABLE"
           DECRYPT_SIZE=$(stat -c%s /tmp/ci_decrypt_test.sql.gz 2>/dev/null || echo "0")
-          if [[ "$DECRYPT_SIZE" -lt 100 ]]; then
-            echo "FAIL: Decrypted DB backup is suspiciously small (${DECRYPT_SIZE} bytes)."
-            exit 1
-          fi
-          echo "PASS: Decryption succeeded (${DECRYPT_SIZE} bytes of SQL dump)."
+          echo "PASS: DB backup decrypted, gzip-valid, contains SQL schema (${DECRYPT_SIZE} bytes)."
           rm -f /tmp/ci_decrypt_test.sql.gz
 
-          # Verify tampered file is rejected
+          node deploy/crypto-backup.mjs decrypt "./ci-backups-test/${STORAGE_ENC}" "/tmp/ci_decrypt_storage.tar.gz"
+          tar -tzf /tmp/ci_decrypt_storage.tar.gz | grep -q "ci_persistence_marker.txt"
+          echo "PASS: Storage backup decrypted and contains persistence marker."
+          rm -f /tmp/ci_decrypt_storage.tar.gz
+
+          # Verify wrong passphrase is rejected with NO file written
+          rm -f /tmp/ci_wrong_pw_out
+          if BACKUP_PASSPHRASE="WrongCiPassphrase!999" node deploy/crypto-backup.mjs decrypt "./ci-backups-test/${DB_ENC}" /tmp/ci_wrong_pw_out 2>&1; then
+            echo "FAIL: Wrong passphrase was accepted!"
+            exit 1
+          fi
+          if [[ -e /tmp/ci_wrong_pw_out ]]; then
+            echo "FAIL: Wrong passphrase emitted plaintext file!"
+            exit 1
+          fi
+          echo "PASS: Wrong passphrase rejected with zero output."
+
+          # Verify tampered file is rejected with NO file written
           TAMPERED_FILE="/tmp/ci_tampered.sql.gz.gcm"
+          rm -f /tmp/ci_should_not_exist
           cp "./ci-backups-test/${DB_ENC}" "$TAMPERED_FILE"
           printf '\x00\x00' | dd of="$TAMPERED_FILE" bs=1 seek=100 conv=notrunc 2>/dev/null
           if node deploy/crypto-backup.mjs decrypt "$TAMPERED_FILE" /tmp/ci_should_not_exist 2>&1; then
             echo "FAIL: Tampered backup was accepted — authentication is broken!"
             exit 1
           fi
-          echo "PASS: Tampered backup was correctly rejected."
+          if [[ -e /tmp/ci_should_not_exist ]]; then
+            echo "FAIL: Tampered backup emitted plaintext file!"
+            exit 1
+          fi
+          echo "PASS: Tampered backup rejected with zero output."
 
       # ── 21. Memory and resource report ────────────────────────────────────────
       - name: Capture resource usage report
