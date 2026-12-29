@@ -197,15 +197,19 @@ jobs:
           echo "IMAGE_BYTES=${IMAGE_BYTES}" >> "$GITHUB_ENV"
           echo "Size (docker images): ${IMAGE_HUMAN}"
           echo "Size (exact bytes):   ${IMAGE_BYTES}"
-          python3 -c "import os; b=int(os.environ['IMAGE_BYTES']); mib=b/1048576; mb=b/1000000; red_gb=(1430.0-mb)/1430.0*100; red_gib=(1464.32-mib)/1464.32*100; print(f'Decimal: {mb:.1f} MB (vs 1430 MB = {red_gb:.1f}% reduction)'); print(f'Binary:  {mib:.1f} MiB (vs 1.43 GiB = {red_gib:.1f}% reduction)')"
+          IMAGE_BYTES="$IMAGE_BYTES" python3 -c "import os; b=int(os.environ['IMAGE_BYTES']); mib=b/1048576; mb=b/1000000; red_gb=(1430.0-mb)/1430.0*100; red_gib=(1464.32-mib)/1464.32*100; print(f'Decimal: {mb:.1f} MB (vs 1430 MB = {red_gb:.1f}% reduction)'); print(f'Binary:  {mib:.1f} MiB (vs 1.43 GiB = {red_gib:.1f}% reduction)')"
           echo ""
           echo "=== Docker Image History (layer sizes) ==="
-          docker history --human=true --format "{{.Size}}\t{{.CreatedBy}}" nextstoprussia-app:ci | head -n 35 | tee /tmp/ci_layers.txt
+          docker history --human=true --format "{{.Size}}\t{{.CreatedBy}}" nextstoprussia-app:ci > /tmp/ci_layers_all.txt
+          head -n 35 /tmp/ci_layers_all.txt > /tmp/ci_layers.txt
+          cat /tmp/ci_layers.txt
           echo ""
           echo "=== Runner Docker System DF (NOT an EC2 estimate) ==="
           docker system df
-          LAYERS_TOP=$(docker history --human=true --format "{{.Size}} {{.CreatedBy}}" nextstoprussia-app:ci | awk '$1 != "0B"' | head -n 8 | cut -c1-55 | tr '\n' '|' | sed 's/|$//')
-          echo "::notice title=Phase3-Image::size=${IMAGE_HUMAN} bytes=${IMAGE_BYTES} build=${BUILD_DURATION} prev=1.43GB"
+          awk '$1 != "0B"' /tmp/ci_layers_all.txt > /tmp/ci_layers_nonzero.txt
+          LAYERS_TOP=$(head -n 8 /tmp/ci_layers_nonzero.txt | cut -c1-55 | tr '\n' '|' | sed 's/|$//')
+          RED_STR=$(IMAGE_BYTES="$IMAGE_BYTES" python3 -c "import os; b=int(os.environ['IMAGE_BYTES']); mb=b/1000000; mib=b/1048576; print(f'{mb:.1f}MB({mib:.1f}MiB) red_vs_1430MB={(1430.0-mb)/1430.0*100:.1f}%')")
+          echo "::notice title=Phase3-Image::size=${IMAGE_HUMAN} ${RED_STR} bytes=${IMAGE_BYTES} build=${BUILD_DURATION} prev=1.43GB"
           echo "::notice title=Phase3-Layers::${LAYERS_TOP}"
 
       # ── 9. Assert resolved Caddy port mappings before startup ───────────────
@@ -1113,7 +1117,9 @@ jobs:
           echo "  Host swap:" | tee -a /tmp/ci_oom_summary.txt
           free -m | tee -a /tmp/ci_oom_summary.txt
           ONELINER=$(cat /tmp/ci_telemetry_oneliner.txt 2>/dev/null || echo "none")
+          PHASES_LINE=$(grep -E '^  (idle|public_browse|admin_dashboard|product_crud|enquiry_and_csv|media_upload_sharp|simultaneous_db_writes|concurrent_http_load)' /tmp/ci_telemetry_summary.txt 2>/dev/null | sed 's/^  //' | tr -s ' ' | tr '\n' '|' | sed 's/|$//' || echo "none")
           echo "::notice title=Phase3-Memory::${ONELINER}"
+          echo "::notice title=Phase3-Phases::${PHASES_LINE}"
           echo "::notice title=Phase3-OOM-HTTP::pg_err=${PG_ERRS} pub_err=${PUBLIC_ERRORS:-na} adm_err=${ADMIN_ERRORS:-na} wr_err=${WRITE_ERRORS:-na}/11 ld_err=${LOAD_ERRORS:-na}/${LOAD_TOTAL:-na} ${OOM_SUMMARY}"
 
       # ── 18. Test persistent storage ───────────────────────────────────────────
@@ -1351,5 +1357,5 @@ jobs:
         run: |
           docker compose $DC_FILES down --volumes --remove-orphans || true
           docker rmi nextstoprussia-app:ci || true
-          rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png /tmp/ci_enquiries_export.csv /tmp/ci_stop_sampler /tmp/ci_phase.txt /tmp/docker_stats.csv /tmp/ci_layers.txt /tmp/ci_telemetry_summary.txt /tmp/ci_telemetry_oneliner.txt /tmp/ci_oom_summary.txt /tmp/ci_sampler.log || true
+          rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png /tmp/ci_enquiries_export.csv /tmp/ci_stop_sampler /tmp/ci_phase.txt /tmp/docker_stats.csv /tmp/ci_layers.txt /tmp/ci_layers_all.txt /tmp/ci_layers_nonzero.txt /tmp/ci_telemetry_summary.txt /tmp/ci_telemetry_oneliner.txt /tmp/ci_oom_summary.txt /tmp/ci_sampler.log || true
           echo "PASS: Cleanup complete."
