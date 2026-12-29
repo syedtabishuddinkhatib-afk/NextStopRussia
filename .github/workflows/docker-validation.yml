@@ -226,7 +226,7 @@ jobs:
           # from http://localhost:8080 to https://ci.nextstoprussia.test (port 443
           # from Caddy's perspective, served externally on 8443).
           # 308 is correct here — it is not an application failure.
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/ || echo "000")
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://ci.nextstoprussia.test:8080/ || echo "000")
           echo "HTTP status from Caddy on :8080: $HTTP_CODE"
 
           if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "301" || "$HTTP_CODE" == "302" ]]; then
@@ -234,7 +234,7 @@ jobs:
 
           elif [[ "$HTTP_CODE" == "308" ]]; then
             # Verify the redirect points to HTTPS on the CI hostname — not a blind accept
-            LOCATION=$(curl -s -o /dev/null -w "%{header_json}" http://localhost:8080/ \
+            LOCATION=$(curl -s -o /dev/null -w "%{header_json}" http://ci.nextstoprussia.test:8080/ \
               | python3 -c "import sys,json; h=json.load(sys.stdin); print(h.get('location',[''])[0])" \
               2>/dev/null || echo "")
             echo "Redirect Location: $LOCATION"
