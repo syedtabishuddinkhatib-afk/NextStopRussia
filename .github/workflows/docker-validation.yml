@@ -311,52 +311,227 @@ jobs:
           fi
           echo "PASS: Only Caddy (8080) is published in CI. postgres and app are internal-only."
 
-      # ── 17. Functional tests (skippable) ─────────────────────────────────────
-      - name: Functional tests — product creation
+      # ── 17. Seed CI database (creates initial admin + roles + branding) ─────────
+      - name: Seed CI database
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
-          # Create a test pharma product via the internal API (bypasses public rate limits)
+          # The seed is fully idempotent: roles use upsert, admin uses findUnique guard.
+          # Running it here is safe and will not overwrite any existing production data
+          # because this is a fresh disposable CI database.
+          # DATABASE_URL in .env points to the CI postgres container only.
+          echo "Running database seed (idempotent)..."
+          docker compose exec -T app sh -c '
+            cd /app
+            npx tsx prisma/seed.ts
+          '
+          echo "PASS: CI database seeded."
+
+      # ── 17a. Verify admin account exists ─────────────────────────────────────
+      - name: Verify CI admin account exists in database
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          # Confirm the admin row is present before attempting login.
+          # Email is printed; password is NEVER logged.
+          ADMIN_ROW=$(docker compose exec -T postgres psql \
+            -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+            -t -c "SELECT email FROM \"User\" WHERE email = '${INITIAL_ADMIN_EMAIL}' LIMIT 1;" \
+            | tr -d '[:space:]')
+          echo "Admin email in database: '${ADMIN_ROW}'"
+          if [[ "$ADMIN_ROW" != "${INITIAL_ADMIN_EMAIL}" ]]; then
+            echo "FAIL: Admin account not found in CI database after seeding."
+            exit 1
+          fi
+          echo "PASS: Admin account exists."
+
+      # ── 18. Functional tests (skippable) ─────────────────────────────────────
+      - name: Functional tests — admin login
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
           APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
             "$(docker compose ps -q app)" | head -n 1)
           BASE="http://${APP_IP}:3000"
+          echo "App internal base URL: $BASE"
 
-          # Login and get session cookie
-          LOGIN=$(curl -s -c /tmp/ci_cookies.txt -X POST "$BASE/api/auth/login" \
+          # Password is passed via env var and never echoed into the log
+          LOGIN_BODY=$(printf '{"email":"%s","password":"%s"}' \
+            "$INITIAL_ADMIN_EMAIL" "$INITIAL_ADMIN_PASSWORD")
+
+          LOGIN_RESPONSE=$(curl -s -c /tmp/ci_cookies.txt \
+            -X POST "$BASE/api/auth/login" \
             -H "Content-Type: application/json" \
-            -d "{\"email\":\"${INITIAL_ADMIN_EMAIL}\",\"password\":\"${INITIAL_ADMIN_PASSWORD}\"}" \
+            -d "$LOGIN_BODY" \
             -w "\n%{http_code}")
-          LOGIN_CODE=$(echo "$LOGIN" | tail -1)
-          echo "Login status: $LOGIN_CODE"
+          LOGIN_CODE=$(echo "$LOGIN_RESPONSE" | tail -1)
+          LOGIN_BODY_RESP=$(echo "$LOGIN_RESPONSE" | head -n -1)
+
+          echo "Login HTTP status: $LOGIN_CODE"
+          # Print response body but mask any password echo
+          echo "$LOGIN_BODY_RESP" | sed 's/"password":"[^"]*"/"password":"***"/g'
+
           if [[ "$LOGIN_CODE" != "200" ]]; then
             echo "FAIL: Admin login failed (status $LOGIN_CODE)."
-            echo "$LOGIN"
+            echo "Diagnostic: check that INITIAL_ADMIN_EMAIL and INITIAL_ADMIN_PASSWORD"
+            echo "  in the workflow env block match the values used by prisma/seed.ts."
             exit 1
           fi
           echo "PASS: Admin login succeeded."
 
-      - name: Functional tests — enquiry submission
+      - name: Functional tests — pharma product creation & listing
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
           APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
             "$(docker compose ps -q app)" | head -n 1)
           BASE="http://${APP_IP}:3000"
 
-          ENQUIRY=$(curl -s -X POST "$BASE/api/enquiries" \
+          # Create a pharma product (requires MANAGE_CATALOGS permission)
+          CREATE_RESP=$(curl -s -b /tmp/ci_cookies.txt \
+            -X POST "$BASE/api/admin/products" \
+            -H "Content-Type: application/json" \
+            -d '{
+              "domain": "pharma",
+              "name": "CI Test Paracetamol Tablet",
+              "slug": "ci-test-paracetamol",
+              "shortDescription": "CI-only test product — safe to delete",
+              "description": "Automated CI test product created by the Docker validation workflow.",
+              "status": "published"
+            }' -w "\n%{http_code}")
+          CREATE_CODE=$(echo "$CREATE_RESP" | tail -1)
+          CREATE_BODY=$(echo "$CREATE_RESP" | head -n -1)
+          echo "Product creation status: $CREATE_CODE"
+          if [[ "$CREATE_CODE" != "200" && "$CREATE_CODE" != "201" ]]; then
+            echo "FAIL: Product creation failed ($CREATE_CODE)."
+            echo "$CREATE_BODY"
+            exit 1
+          fi
+          PRODUCT_ID=$(echo "$CREATE_BODY" | python3 -c "import sys,json; print(json.load(sys.stdin).get('item',{}).get('id',''))" 2>/dev/null || echo "")
+          echo "Created product ID: $PRODUCT_ID"
+          echo "PASS: Pharma product created."
+
+          # List products (verify it appears)
+          LIST_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+            -o /dev/null -w "%{http_code}" \
+            "$BASE/api/admin/products?domain=pharma")
+          echo "Product list status: $LIST_CODE"
+          if [[ "$LIST_CODE" != "200" ]]; then
+            echo "FAIL: Product listing failed ($LIST_CODE)."
+            exit 1
+          fi
+          echo "PASS: Product listing returned $LIST_CODE."
+
+          # Save product ID for the detail test below
+          echo "CI_PRODUCT_ID=${PRODUCT_ID}" >> "$GITHUB_ENV"
+
+      - name: Functional tests — product detail & public page
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            "$(docker compose ps -q app)" | head -n 1)
+          BASE="http://${APP_IP}:3000"
+
+          # Admin product detail (by ID, if captured)
+          if [[ -n "$CI_PRODUCT_ID" ]]; then
+            DETAIL_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+              -o /dev/null -w "%{http_code}" \
+              "$BASE/api/admin/products/${CI_PRODUCT_ID}")
+            echo "Admin product detail status: $DETAIL_CODE"
+            if [[ "$DETAIL_CODE" != "200" ]]; then
+              echo "FAIL: Admin product detail failed ($DETAIL_CODE)."
+              exit 1
+            fi
+            echo "PASS: Admin product detail returned $DETAIL_CODE."
+          else
+            echo "SKIP: Product ID not captured — skipping detail check."
+          fi
+
+          # Public pharma page (no auth required)
+          PUBLIC_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+            "http://localhost:8080/pharma")
+          echo "Public pharma page status: $PUBLIC_CODE"
+          if [[ "$PUBLIC_CODE" != "200" && "$PUBLIC_CODE" != "301" && "$PUBLIC_CODE" != "302" ]]; then
+            echo "WARN: Public pharma page returned $PUBLIC_CODE (may not be implemented yet)."
+          else
+            echo "PASS: Public pharma page returned $PUBLIC_CODE."
+          fi
+
+      - name: Functional tests — enquiry submission & admin management
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            "$(docker compose ps -q app)" | head -n 1)
+          BASE="http://${APP_IP}:3000"
+
+          # Public enquiry submission (no auth)
+          ENQ_RESP=$(curl -s \
+            -X POST "$BASE/api/enquiries" \
             -H "Content-Type: application/json" \
             -d '{
               "category": "general",
-              "fullName": "CI Test User",
-              "email": "ci-test@ci.invalid",
-              "message": "Automated CI test enquiry — safe to delete",
+              "fullName": "CI Test Enquiry User",
+              "email": "ci-enquiry@ci.invalid",
+              "message": "Automated CI test enquiry created by Docker validation workflow. Safe to delete.",
               "privacyConsent": true
             }' -w "\n%{http_code}")
-          ENQ_CODE=$(echo "$ENQUIRY" | tail -1)
+          ENQ_CODE=$(echo "$ENQ_RESP" | tail -1)
+          ENQ_BODY=$(echo "$ENQ_RESP" | head -n -1)
           echo "Enquiry submission status: $ENQ_CODE"
           if [[ "$ENQ_CODE" != "200" && "$ENQ_CODE" != "201" ]]; then
-            echo "WARN: Enquiry submission returned $ENQ_CODE (endpoint may require auth or rate-limit applies)."
-          else
-            echo "PASS: Enquiry submission returned $ENQ_CODE."
+            echo "FAIL: Enquiry submission failed ($ENQ_CODE)."
+            echo "$ENQ_BODY"
+            exit 1
           fi
+          ENQ_ID=$(echo "$ENQ_BODY" | python3 -c "import sys,json; print(json.load(sys.stdin).get('enquiry',{}).get('id',''))" 2>/dev/null || echo "")
+          echo "Created enquiry ID: $ENQ_ID"
+          echo "PASS: Enquiry submitted ($ENQ_CODE)."
+
+          # Admin: list enquiries
+          LIST_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+            -o /dev/null -w "%{http_code}" \
+            "$BASE/api/admin/enquiries")
+          echo "Admin enquiry list status: $LIST_CODE"
+          if [[ "$LIST_CODE" != "200" ]]; then
+            echo "FAIL: Admin enquiry listing failed ($LIST_CODE)."
+            exit 1
+          fi
+          echo "PASS: Admin enquiry list returned $LIST_CODE."
+
+          # Admin: update enquiry status (if ID captured)
+          if [[ -n "$ENQ_ID" ]]; then
+            UPDATE_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+              -X PATCH "$BASE/api/admin/enquiries/${ENQ_ID}" \
+              -H "Content-Type: application/json" \
+              -d '{"status":"in_progress"}' \
+              -o /dev/null -w "%{http_code}")
+            echo "Enquiry status update: $UPDATE_CODE"
+            if [[ "$UPDATE_CODE" != "200" ]]; then
+              echo "WARN: Enquiry update returned $UPDATE_CODE."
+            else
+              echo "PASS: Enquiry status updated."
+            fi
+          fi
+
+      - name: Functional tests — CSV export
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+            "$(docker compose ps -q app)" | head -n 1)
+          BASE="http://${APP_IP}:3000"
+
+          EXPORT_RESP=$(curl -s -b /tmp/ci_cookies.txt \
+            -o /tmp/ci_enquiries_export.csv \
+            -w "%{http_code}" \
+            "$BASE/api/admin/enquiries/export")
+          echo "CSV export status: $EXPORT_RESP"
+          if [[ "$EXPORT_RESP" != "200" ]]; then
+            echo "FAIL: CSV export failed ($EXPORT_RESP)."
+            exit 1
+          fi
+          EXPORT_SIZE=$(stat -c%s /tmp/ci_enquiries_export.csv 2>/dev/null || echo "0")
+          echo "CSV size: ${EXPORT_SIZE} bytes"
+          if [[ "$EXPORT_SIZE" -lt 10 ]]; then
+            echo "FAIL: CSV export is empty."
+            exit 1
+          fi
+          echo "PASS: CSV export returned ${EXPORT_SIZE} bytes."
 
       - name: Functional tests — media upload
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
@@ -365,19 +540,36 @@ jobs:
             "$(docker compose ps -q app)" | head -n 1)
           BASE="http://${APP_IP}:3000"
 
-          # Create a minimal 1x1 PNG test file
+          # Create a minimal valid 1x1 PNG
           printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' \
             > /tmp/ci_test_1x1.png
 
-          UPLOAD=$(curl -s -b /tmp/ci_cookies.txt \
+          UPLOAD_RESP=$(curl -s -b /tmp/ci_cookies.txt \
             -F "file=@/tmp/ci_test_1x1.png;type=image/png" \
-            "$BASE/api/media/upload" \
+            "$BASE/api/admin/media" \
             -w "\n%{http_code}")
-          UPLOAD_CODE=$(echo "$UPLOAD" | tail -1)
+          UPLOAD_CODE=$(echo "$UPLOAD_RESP" | tail -1)
           echo "Media upload status: $UPLOAD_CODE"
           if [[ "$UPLOAD_CODE" != "200" && "$UPLOAD_CODE" != "201" ]]; then
-            echo "WARN: Media upload returned $UPLOAD_CODE (may require session or feature flag)."
+            echo "WARN: Media upload returned $UPLOAD_CODE (may require additional config)."
           else
+            # Associate uploaded image with CI product if both IDs are known
+            MEDIA_ID=$(echo "$UPLOAD_RESP" | head -n -1 | \
+              python3 -c "import sys,json; print(json.load(sys.stdin).get('asset',{}).get('id',''))" 2>/dev/null || echo "")
+            echo "Uploaded media ID: $MEDIA_ID"
+            if [[ -n "$CI_PRODUCT_ID" && -n "$MEDIA_ID" ]]; then
+              ASSOC_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+                -X PATCH "$BASE/api/admin/products/${CI_PRODUCT_ID}" \
+                -H "Content-Type: application/json" \
+                -d "{\"coverImageUrl\":\"/api/admin/media/${MEDIA_ID}\"}" \
+                -o /dev/null -w "%{http_code}")
+              echo "Product image association status: $ASSOC_CODE"
+              if [[ "$ASSOC_CODE" != "200" ]]; then
+                echo "WARN: Product image association returned $ASSOC_CODE."
+              else
+                echo "PASS: Product image associated."
+              fi
+            fi
             echo "PASS: Media upload succeeded ($UPLOAD_CODE)."
           fi
 
