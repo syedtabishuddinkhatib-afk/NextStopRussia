@@ -239,11 +239,26 @@ jobs:
       # ── 16. Verify internal services are NOT publicly exposed ─────────────────
       - name: Verify network isolation (postgres & app NOT public)
         run: |
-          if docker compose port postgres 5432 2>/dev/null | grep -q ":"; then
+          # docker compose port can echo the container-internal address even when
+          # no host port is mapped, causing a false positive with grep ":".
+          # Use docker inspect HostBindings instead — empty array = not published.
+
+          POSTGRES_ID=$(docker compose ps -q postgres)
+          APP_ID=$(docker compose ps -q app)
+
+          PG_BOUND=$(docker inspect "$POSTGRES_ID" \
+            --format '{{index .HostConfig.PortBindings "5432/tcp"}}')
+          APP_BOUND=$(docker inspect "$APP_ID" \
+            --format '{{index .HostConfig.PortBindings "3000/tcp"}}')
+
+          echo "postgres 5432 host bindings: '${PG_BOUND}'"
+          echo "app 3000 host bindings:      '${APP_BOUND}'"
+
+          if [[ -n "$PG_BOUND" && "$PG_BOUND" != "[]" ]]; then
             echo "FAIL: postgres:5432 is exposed publicly — this must not happen!"
             exit 1
           fi
-          if docker compose port app 3000 2>/dev/null | grep -q ":"; then
+          if [[ -n "$APP_BOUND" && "$APP_BOUND" != "[]" ]]; then
             echo "FAIL: app:3000 is exposed publicly — this must not happen!"
             exit 1
           fi
