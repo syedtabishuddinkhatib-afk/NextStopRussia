@@ -26,7 +26,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 ENV NODE_OPTIONS="--max-old-space-size=1024"
 RUN npx next build
 
-# Assemble clean minimal runtime tree in a single directory so runner has ZERO duplicated layers
+# Assemble clean minimal runtime tree in a single directory (zero duplicated layers)
 RUN mkdir -p /app/runtime-root/prisma /app/runtime-root/storage/uploads /app/runtime-root/storage/attachments \
   && cp -a /app/.next/standalone/. /app/runtime-root/ \
   && cp -a /app/.next/static /app/runtime-root/.next/static \
@@ -38,20 +38,35 @@ RUN mkdir -p /app/runtime-root/prisma /app/runtime-root/storage/uploads /app/run
             /app/runtime-root/prisma/*.db /app/runtime-root/prisma/*.db-journal /app/runtime-root/prisma/*.ts \
   && cp -a /app/prisma/schema.prisma /app/runtime-root/prisma/schema.prisma \
   && cp -a /app/dist-seed/. /app/runtime-root/prisma/ \
-  && mkdir -p /app/runtime-root/node_modules/@img /app/runtime-root/node_modules/@prisma \
-  && cp -a /app/node_modules/@img/. /app/runtime-root/node_modules/@img/ \
-  && cp -a /app/node_modules/sharp /app/runtime-root/node_modules/ \
-  && cp -a /app/node_modules/detect-libc /app/runtime-root/node_modules/ \
-  && cp -a /app/node_modules/.prisma /app/runtime-root/node_modules/ \
-  && cp -a /app/node_modules/@prisma/client /app/runtime-root/node_modules/@prisma/ \
-  && cp -a /app/node_modules/prisma /app/runtime-root/node_modules/ \
-  && cp -a /app/node_modules/@prisma/engines /app/runtime-root/node_modules/@prisma/ \
-  && cp -a /app/node_modules/@prisma/config /app/runtime-root/node_modules/@prisma/ \
-  && cp -a /app/node_modules/@prisma/debug /app/runtime-root/node_modules/@prisma/ \
-  && cp -a /app/node_modules/@prisma/engines-version /app/runtime-root/node_modules/@prisma/ \
-  && cp -a /app/node_modules/@prisma/fetch-engine /app/runtime-root/node_modules/@prisma/ \
-  && cp -a /app/node_modules/@prisma/get-platform /app/runtime-root/node_modules/@prisma/ \
+  && node -e ' \
+       const fs = require("fs"), path = require("path"); \
+       const srcNm = "/app/node_modules", dstNm = "/app/runtime-root/node_modules"; \
+       const seen = new Set(); \
+       function walk(pkg) { \
+         if (seen.has(pkg)) return; \
+         const pj = path.join(srcNm, pkg, "package.json"); \
+         if (!fs.existsSync(pj)) return; \
+         seen.add(pkg); \
+         const d = JSON.parse(fs.readFileSync(pj, "utf8")); \
+         for (const dep of Object.keys(d.dependencies || {})) walk(dep); \
+       } \
+       walk("prisma"); \
+       walk("sharp"); \
+       seen.add(".prisma"); \
+       seen.add("@prisma/client"); \
+       seen.add("@img"); \
+       seen.add("detect-libc"); \
+       for (const pkg of seen) { \
+         const s = path.join(srcNm, pkg), t = path.join(dstNm, pkg); \
+         if (!fs.existsSync(s)) continue; \
+         fs.mkdirSync(path.dirname(t), { recursive: true }); \
+         fs.cpSync(s, t, { recursive: true, dereference: false, force: true }); \
+       } \
+       console.log("Copied runtime packages:", seen.size); \
+     ' \
   && rm -rf /app/runtime-root/node_modules/@prisma/engines/node_modules \
+            /app/runtime-root/node_modules/prisma/libquery_engine-* \
+            /app/runtime-root/node_modules/prisma/query_engine-* \
             /app/runtime-root/node_modules/prisma/README.md \
             /app/runtime-root/node_modules/.prisma/client/*.d.ts \
             /app/runtime-root/node_modules/@prisma/client/runtime/*.map \
