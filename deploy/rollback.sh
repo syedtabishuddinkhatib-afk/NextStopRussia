@@ -23,7 +23,10 @@ load_env_safe() {
     if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
       val="${BASH_REMATCH[1]}"
     fi
-    export "${key}=${val}"
+    # Respect explicit caller environment overrides
+    if [[ -z "${!key+x}" ]]; then
+      export "${key}=${val}"
+    fi
   done < "$env_file"
 }
 

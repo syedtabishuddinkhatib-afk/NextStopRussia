@@ -29,7 +29,10 @@ load_env_safe() {
     if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
       val="${BASH_REMATCH[1]}"
     fi
-    export "${key}=${val}"
+    # Respect explicit caller environment overrides (e.g. KEEP_BACKUPS=1 ./deploy/backup.sh)
+    if [[ -z "${!key+x}" ]]; then
+      export "${key}=${val}"
+    fi
   done < "$env_file"
 }
 
@@ -59,7 +62,7 @@ fi
 echo "[0/4] Checking available disk space before creating backup..."
 DB_BYTES="$(docker compose exec -T postgres psql -U "$DB_USER" -d "$DB_NAME" -Atc "SELECT pg_database_size(current_database());" 2>/dev/null | tr -d '[:space:]' || echo "0")"
 [[ "$DB_BYTES" =~ ^[0-9]+$ ]] || DB_BYTES=0
-STORAGE_KB="$(docker compose exec -T app sh -c 'du -sk /app/storage 2>/dev/null | awk "{print \$1}"' 2>/dev/null | tr -d '[:space:]' || echo "0")"
+STORAGE_KB="$(docker compose exec -T app sh -c 'du -sk /app/storage 2>/dev/null | cut -f1' 2>/dev/null | tr -d '[:space:]' || echo "0")"
 [[ "$STORAGE_KB" =~ ^[0-9]+$ ]] || STORAGE_KB=0
 STORAGE_BYTES=$((STORAGE_KB * 1024))
 
