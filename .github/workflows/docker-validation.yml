@@ -326,7 +326,30 @@ jobs:
           '
           echo "PASS: CI database seeded."
 
-      # ── 17a. Verify admin account exists ─────────────────────────────────────
+      # ── 17a. Clear mustChangePassword for CI admin ────────────────────────────
+      - name: Clear mustChangePassword for CI admin
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          # prisma/seed.ts hardcodes mustChangePassword=true on all new admins.
+          # requireApiAuth() in src/lib/auth.ts returns HTTP 403 (MUST_CHANGE_PASSWORD)
+          # for any admin API call when this flag is set, blocking all functional tests.
+          # This CI-only SQL update clears it for the disposable CI admin ONLY.
+          # It has no effect on production because this database is ephemeral.
+          docker compose exec -T postgres psql \
+            -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+            -c "UPDATE \"User\" SET \"mustChangePassword\" = false WHERE email = '${INITIAL_ADMIN_EMAIL}';"
+          echo "PASS: mustChangePassword cleared for CI admin."
+
+      # ── 17b. Add CI hostname to /etc/hosts ───────────────────────────────────
+      - name: Add CI hostname to /etc/hosts
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          # ci.nextstoprussia.test must resolve to localhost so curl can reach
+          # Caddy on port 8443 using the hostname Caddy's TLS cert is issued for.
+          echo "127.0.0.1 ci.nextstoprussia.test" | sudo tee -a /etc/hosts
+          echo "PASS: CI hostname registered."
+
+      # ── 17c. Verify admin account exists ─────────────────────────────────────
       - name: Verify CI admin account exists in database
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
@@ -334,30 +357,49 @@ jobs:
           # Email is printed; password is NEVER logged.
           ADMIN_ROW=$(docker compose exec -T postgres psql \
             -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
-            -t -c "SELECT email FROM \"User\" WHERE email = '${INITIAL_ADMIN_EMAIL}' LIMIT 1;" \
+            -t -c "SELECT email FROM \"User\" WHERE email = '${INITIAL_ADMIN_EMAIL}' AND \"mustChangePassword\" = false LIMIT 1;" \
             | tr -d '[:space:]')
-          echo "Admin email in database: '${ADMIN_ROW}'"
+          echo "Admin email in database (mustChangePassword=false): '${ADMIN_ROW}'"
           if [[ "$ADMIN_ROW" != "${INITIAL_ADMIN_EMAIL}" ]]; then
-            echo "FAIL: Admin account not found in CI database after seeding."
+            echo "FAIL: Admin account not found or mustChangePassword still set."
             exit 1
           fi
-          echo "PASS: Admin account exists."
+          echo "PASS: Admin account exists and is ready for login."
 
       # ── 18. Functional tests (skippable) ─────────────────────────────────────
-      - name: Functional tests — admin login
+      - name: Functional tests — admin login (HTTPS + Secure cookie)
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
-          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-            "$(docker compose ps -q app)" | head -n 1)
-          BASE="http://${APP_IP}:3000"
-          echo "App internal base URL: $BASE"
+          # All authenticated requests go via Caddy HTTPS on ci.nextstoprussia.test:8443.
+          # -k skips certificate verification for Caddy's internal (self-signed) CA cert.
+          # This is CI-only; production uses Let's Encrypt via a real domain.
+          # The Secure cookie flag requires HTTPS — using HTTP would silently drop it.
+          CI_BASE="https://ci.nextstoprussia.test:8443"
+          COOKIE_JAR="/tmp/ci_cookies.txt"
+          echo "CI_BASE=${CI_BASE}" >> "$GITHUB_ENV"
+          echo "COOKIE_JAR=${COOKIE_JAR}" >> "$GITHUB_ENV"
 
-          # Password is passed via env var and never echoed into the log
+          # Wait for Caddy to issue the internal TLS cert (usually < 5s)
+          for i in $(seq 1 12); do
+            PROBE=$(curl -sk -o /dev/null -w "%{http_code}" "${CI_BASE}/" || echo "000")
+            if [[ "$PROBE" == "200" || "$PROBE" == "301" || "$PROBE" == "302" ]]; then
+              echo "Caddy HTTPS ready after ${i} probes."
+              break
+            fi
+            if [[ "$i" -eq 12 ]]; then
+              echo "FAIL: Caddy HTTPS did not become ready."
+              docker compose logs caddy
+              exit 1
+            fi
+            sleep 5
+          done
+
+          # Password is passed via env var; never echoed into the log
           LOGIN_BODY=$(printf '{"email":"%s","password":"%s"}' \
             "$INITIAL_ADMIN_EMAIL" "$INITIAL_ADMIN_PASSWORD")
 
-          LOGIN_RESPONSE=$(curl -s -c /tmp/ci_cookies.txt \
-            -X POST "$BASE/api/auth/login" \
+          LOGIN_RESPONSE=$(curl -sk -c "$COOKIE_JAR" \
+            -X POST "${CI_BASE}/api/auth/login" \
             -H "Content-Type: application/json" \
             -d "$LOGIN_BODY" \
             -w "\n%{http_code}")
@@ -365,27 +407,33 @@ jobs:
           LOGIN_BODY_RESP=$(echo "$LOGIN_RESPONSE" | head -n -1)
 
           echo "Login HTTP status: $LOGIN_CODE"
-          # Print response body but mask any password echo
           echo "$LOGIN_BODY_RESP" | sed 's/"password":"[^"]*"/"password":"***"/g'
 
           if [[ "$LOGIN_CODE" != "200" ]]; then
             echo "FAIL: Admin login failed (status $LOGIN_CODE)."
-            echo "Diagnostic: check that INITIAL_ADMIN_EMAIL and INITIAL_ADMIN_PASSWORD"
-            echo "  in the workflow env block match the values used by prisma/seed.ts."
+            echo "Diagnostic: check INITIAL_ADMIN_EMAIL and INITIAL_ADMIN_PASSWORD"
+            echo "  match the values used by prisma/seed.ts."
             exit 1
           fi
-          echo "PASS: Admin login succeeded."
+
+          # Verify the session cookie was issued (value is never printed)
+          if grep -q "cms_session" "$COOKIE_JAR" 2>/dev/null; then
+            echo "PASS: Session cookie cms_session is present in cookie jar."
+          else
+            echo "FAIL: cms_session cookie not found after login."
+            cat "$COOKIE_JAR" | sed 's/\t[^\t]*$/\t***/' # mask cookie values
+            exit 1
+          fi
+          echo "PASS: Admin login succeeded with Secure cookie."
 
       - name: Functional tests — pharma product creation & listing
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
-          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-            "$(docker compose ps -q app)" | head -n 1)
-          BASE="http://${APP_IP}:3000"
+          COOKIE_JAR="/tmp/ci_cookies.txt"
 
           # Create a pharma product (requires MANAGE_CATALOGS permission)
-          CREATE_RESP=$(curl -s -b /tmp/ci_cookies.txt \
-            -X POST "$BASE/api/admin/products" \
+          CREATE_RESP=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+            -X POST "${CI_BASE}/api/admin/products" \
             -H "Content-Type: application/json" \
             -d '{
               "domain": "pharma",
@@ -408,9 +456,9 @@ jobs:
           echo "PASS: Pharma product created."
 
           # List products (verify it appears)
-          LIST_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+          LIST_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
             -o /dev/null -w "%{http_code}" \
-            "$BASE/api/admin/products?domain=pharma")
+            "${CI_BASE}/api/admin/products?domain=pharma")
           echo "Product list status: $LIST_CODE"
           if [[ "$LIST_CODE" != "200" ]]; then
             echo "FAIL: Product listing failed ($LIST_CODE)."
@@ -424,15 +472,13 @@ jobs:
       - name: Functional tests — product detail & public page
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
-          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-            "$(docker compose ps -q app)" | head -n 1)
-          BASE="http://${APP_IP}:3000"
+          COOKIE_JAR="/tmp/ci_cookies.txt"
 
           # Admin product detail (by ID, if captured)
           if [[ -n "$CI_PRODUCT_ID" ]]; then
-            DETAIL_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+            DETAIL_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
               -o /dev/null -w "%{http_code}" \
-              "$BASE/api/admin/products/${CI_PRODUCT_ID}")
+              "${CI_BASE}/api/admin/products/${CI_PRODUCT_ID}")
             echo "Admin product detail status: $DETAIL_CODE"
             if [[ "$DETAIL_CODE" != "200" ]]; then
               echo "FAIL: Admin product detail failed ($DETAIL_CODE)."
@@ -443,9 +489,9 @@ jobs:
             echo "SKIP: Product ID not captured — skipping detail check."
           fi
 
-          # Public pharma page (no auth required)
-          PUBLIC_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-            "http://localhost:8080/pharma")
+          # Public pharma page via HTTPS
+          PUBLIC_CODE=$(curl -sk -o /dev/null -w "%{http_code}" \
+            "${CI_BASE}/pharma")
           echo "Public pharma page status: $PUBLIC_CODE"
           if [[ "$PUBLIC_CODE" != "200" && "$PUBLIC_CODE" != "301" && "$PUBLIC_CODE" != "302" ]]; then
             echo "WARN: Public pharma page returned $PUBLIC_CODE (may not be implemented yet)."
@@ -456,13 +502,11 @@ jobs:
       - name: Functional tests — enquiry submission & admin management
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
-          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-            "$(docker compose ps -q app)" | head -n 1)
-          BASE="http://${APP_IP}:3000"
+          COOKIE_JAR="/tmp/ci_cookies.txt"
 
-          # Public enquiry submission (no auth)
-          ENQ_RESP=$(curl -s \
-            -X POST "$BASE/api/enquiries" \
+          # Public enquiry submission (no auth — still via HTTPS for consistency)
+          ENQ_RESP=$(curl -sk \
+            -X POST "${CI_BASE}/api/enquiries" \
             -H "Content-Type: application/json" \
             -d '{
               "category": "general",
@@ -484,9 +528,9 @@ jobs:
           echo "PASS: Enquiry submitted ($ENQ_CODE)."
 
           # Admin: list enquiries
-          LIST_CODE=$(curl -s -b /tmp/ci_cookies.txt \
+          LIST_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
             -o /dev/null -w "%{http_code}" \
-            "$BASE/api/admin/enquiries")
+            "${CI_BASE}/api/admin/enquiries")
           echo "Admin enquiry list status: $LIST_CODE"
           if [[ "$LIST_CODE" != "200" ]]; then
             echo "FAIL: Admin enquiry listing failed ($LIST_CODE)."
@@ -496,8 +540,8 @@ jobs:
 
           # Admin: update enquiry status (if ID captured)
           if [[ -n "$ENQ_ID" ]]; then
-            UPDATE_CODE=$(curl -s -b /tmp/ci_cookies.txt \
-              -X PATCH "$BASE/api/admin/enquiries/${ENQ_ID}" \
+            UPDATE_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+              -X PATCH "${CI_BASE}/api/admin/enquiries/${ENQ_ID}" \
               -H "Content-Type: application/json" \
               -d '{"status":"in_progress"}' \
               -o /dev/null -w "%{http_code}")
@@ -512,14 +556,12 @@ jobs:
       - name: Functional tests — CSV export
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
-          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-            "$(docker compose ps -q app)" | head -n 1)
-          BASE="http://${APP_IP}:3000"
+          COOKIE_JAR="/tmp/ci_cookies.txt"
 
-          EXPORT_RESP=$(curl -s -b /tmp/ci_cookies.txt \
+          EXPORT_RESP=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
             -o /tmp/ci_enquiries_export.csv \
             -w "%{http_code}" \
-            "$BASE/api/admin/enquiries/export")
+            "${CI_BASE}/api/admin/enquiries/export")
           echo "CSV export status: $EXPORT_RESP"
           if [[ "$EXPORT_RESP" != "200" ]]; then
             echo "FAIL: CSV export failed ($EXPORT_RESP)."
@@ -536,17 +578,15 @@ jobs:
       - name: Functional tests — media upload
         if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
         run: |
-          APP_IP=$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
-            "$(docker compose ps -q app)" | head -n 1)
-          BASE="http://${APP_IP}:3000"
+          COOKIE_JAR="/tmp/ci_cookies.txt"
 
           # Create a minimal valid 1x1 PNG
           printf '\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82' \
             > /tmp/ci_test_1x1.png
 
-          UPLOAD_RESP=$(curl -s -b /tmp/ci_cookies.txt \
+          UPLOAD_RESP=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
             -F "file=@/tmp/ci_test_1x1.png;type=image/png" \
-            "$BASE/api/admin/media" \
+            "${CI_BASE}/api/admin/media" \
             -w "\n%{http_code}")
           UPLOAD_CODE=$(echo "$UPLOAD_RESP" | tail -1)
           echo "Media upload status: $UPLOAD_CODE"
@@ -558,8 +598,8 @@ jobs:
               python3 -c "import sys,json; print(json.load(sys.stdin).get('asset',{}).get('id',''))" 2>/dev/null || echo "")
             echo "Uploaded media ID: $MEDIA_ID"
             if [[ -n "$CI_PRODUCT_ID" && -n "$MEDIA_ID" ]]; then
-              ASSOC_CODE=$(curl -s -b /tmp/ci_cookies.txt \
-                -X PATCH "$BASE/api/admin/products/${CI_PRODUCT_ID}" \
+              ASSOC_CODE=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+                -X PATCH "${CI_BASE}/api/admin/products/${CI_PRODUCT_ID}" \
                 -H "Content-Type: application/json" \
                 -d "{\"coverImageUrl\":\"/api/admin/media/${MEDIA_ID}\"}" \
                 -o /dev/null -w "%{http_code}")
@@ -760,5 +800,5 @@ jobs:
         run: |
           docker compose down --volumes --remove-orphans || true
           docker rmi nextstoprussia-app:ci || true
-          rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png || true
+          rm -rf ./ci-backups-test ./.env /tmp/ci_cookies.txt /tmp/ci_test_1x1.png /tmp/ci_enquiries_export.csv || true
           echo "PASS: Cleanup complete."

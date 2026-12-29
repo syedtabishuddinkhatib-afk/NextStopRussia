@@ -1,19 +1,31 @@
 # CI-only Compose override — applied automatically via COMPOSE_FILE env var.
 #
-# Problem: GitHub ubuntu-latest runners have a process already bound to
-#          port 443, so "docker compose up" fails with:
-#          "failed to bind host port 0.0.0.0:443/tcp: address already in use"
+# Changes from production:
 #
-# Fix: replace Caddy's production port bindings (80:80, 443:443) with a
-#      single HTTP-only binding on 8080:80.
+# 1. Port bindings: GitHub runners block port 443. Replace 80:80 / 443:443
+#    with 8080:80 (HTTP, kept for health probes) and 8443:443 (HTTPS, used
+#    for authenticated API tests so the Secure cookie flag is honoured).
 #
-# SITE_DOMAIN is already set to ":80" in the CI .env, so Caddy never
-# attempts ACME/TLS certificate provisioning.
+# 2. Caddyfile: mount .github/Caddyfile.ci instead of ./Caddyfile.
+#    The CI Caddyfile uses `tls internal` (Caddy's own CA) for the hostname
+#    ci.nextstoprussia.test, avoiding Let's Encrypt and real domain requirements.
 #
-# This file is NOT used in production. The base docker-compose.yml
-# (with its 80:80 and 443:443 bindings) is used on the VPS as-is.
+# 3. SITE_DOMAIN: set to the CI test hostname so Caddy binds on that name.
+#
+# 4. GOMEMLIMIT: inherited from production value (48 MiB).
+#
+# This file is NOT used in production.
 
 services:
   caddy:
     ports:
       - "8080:80"
+      - "8443:443"
+    environment:
+      SITE_DOMAIN: ci.nextstoprussia.test
+      ACME_EMAIL: ci@ci.invalid
+      GOMEMLIMIT: "48MiB"
+    volumes:
+      - ./.github/Caddyfile.ci:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config

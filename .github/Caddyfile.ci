@@ -1,0 +1,26 @@
+# CI-only Caddy configuration — uses Caddy's internal CA for self-signed TLS.
+# This file is mounted only in CI via docker-compose.ci-override.yml.
+# It is NOT used in production.
+#
+# Caddy issues a self-signed cert for ci.nextstoprussia.test via its
+# internal CA.  curl uses -k (--insecure) in CI exclusively for this
+# disposable certificate — this never affects production or real users.
+
+ci.nextstoprussia.test {
+	tls internal
+
+	encode zstd gzip
+
+	request_body {
+		max_size 12MB
+	}
+
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy app:3000
+}
