@@ -866,15 +866,17 @@ jobs:
 
           node deploy/crypto-backup.mjs decrypt "./ci-backups-test/${DB_ENC}" "/tmp/ci_decrypt_test.sql.gz"
           gunzip -t /tmp/ci_decrypt_test.sql.gz
-          gunzip -c /tmp/ci_decrypt_test.sql.gz | grep -q "CREATE TABLE"
+          gunzip -c /tmp/ci_decrypt_test.sql.gz > /tmp/ci_decrypt_test.sql
+          grep -q "CREATE TABLE" /tmp/ci_decrypt_test.sql
           DECRYPT_SIZE=$(stat -c%s /tmp/ci_decrypt_test.sql.gz 2>/dev/null || echo "0")
           echo "PASS: DB backup decrypted, gzip-valid, contains SQL schema (${DECRYPT_SIZE} bytes)."
-          rm -f /tmp/ci_decrypt_test.sql.gz
+          rm -f /tmp/ci_decrypt_test.sql.gz /tmp/ci_decrypt_test.sql
 
           node deploy/crypto-backup.mjs decrypt "./ci-backups-test/${STORAGE_ENC}" "/tmp/ci_decrypt_storage.tar.gz"
-          tar -tzf /tmp/ci_decrypt_storage.tar.gz | grep -q "ci_persistence_marker.txt"
+          tar -tzf /tmp/ci_decrypt_storage.tar.gz > /tmp/ci_storage_list.txt
+          grep -q "ci_persistence_marker.txt" /tmp/ci_storage_list.txt
           echo "PASS: Storage backup decrypted and contains persistence marker."
-          rm -f /tmp/ci_decrypt_storage.tar.gz
+          rm -f /tmp/ci_decrypt_storage.tar.gz /tmp/ci_storage_list.txt
 
           # Verify wrong passphrase is rejected with NO file written
           rm -f /tmp/ci_wrong_pw_out
@@ -905,6 +907,7 @@ jobs:
 
       # ── 21. Memory and resource report ────────────────────────────────────────
       - name: Capture resource usage report
+        if: always()
         run: |
           echo "======================================================================"
           echo "  RESOURCE REPORT — GitHub Ubuntu Runner vs AWS t3.micro estimate"
@@ -940,6 +943,7 @@ jobs:
 
       # ── 22. Upload resource report as artifact ────────────────────────────────
       - name: Save resource report to file
+        if: always()
         run: |
           {
             echo "Docker Validation Report — $(date -u)"
