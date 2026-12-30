@@ -281,6 +281,7 @@ async function main() {
         assert(internal.to.includes(CENTRAL_EMAIL), `Missing central admin copy for ${route}`);
         assert(!internal.to.includes(CUSTOMER_EMAIL), `Customer email leaked into internal recipients for ${route}`);
         assert(internal.cc === undefined && internal.bcc === undefined, `Unexpected CC/BCC on internal mail`);
+        assert(internal.replyTo === CUSTOMER_EMAIL, `Expected replyTo=${CUSTOMER_EMAIL} on internal notification for ${route}`);
 
         // Ensure NO unrelated vertical leaked
         for (const [otherRoute, otherAddr] of Object.entries(ROUTE_EMAILS)) {
@@ -289,9 +290,10 @@ async function main() {
           }
         }
 
-        // Ack must target customer only, no CC/BCC
+        // Ack must target customer only, no CC/BCC, no replyTo
         assert(ack.to.length === 1 && ack.to[0] === CUSTOMER_EMAIL, `Unexpected ack recipient for ${route}`);
         assert(ack.cc === undefined && ack.bcc === undefined, `Unexpected CC/BCC on ack mail`);
+        assert(ack.replyTo === undefined, `Unexpected replyTo on customer ack mail`);
         assert(ack.html.includes("https://synthetic.invalid"), `Canonical URL missing from ack`);
 
         return {
@@ -459,8 +461,8 @@ async function main() {
       };
     });
 
-    // ── H. Invalid `default` behavior audit (real bug check!) ────────────────
-    await runScenario("audit:invalid_default_skips_contact_email", async () => {
+    // ── H. EMAIL-ROUTE-01: Invalid & placeholder `default` + valid contact ───
+    await runScenario("fallback:invalid_default_falls_back_to_contact_email", async () => {
       setSmtpEnv("smtp");
       resetCapture();
       activeConfig = {
@@ -474,24 +476,148 @@ async function main() {
         email: CUSTOMER_EMAIL,
         payload: {},
       });
-      if (capturedMails.length === 1) {
-        findings.push({
-          severity: "MEDIUM",
-          id: "EMAIL-ROUTE-01",
-          note: "In src/lib/email.ts line 167, `routingMap.default || settings.contact.email` treats a non-empty invalid/placeholder `default` string as truthy and does NOT fall back to `settings.contact.email`. (Admin PUT validates new saves, but corrupted/seeded values bypass fallback.)",
-        });
-      }
-      // Check replyTo observation once
-      findings.push({
-        severity: "LOW",
-        id: "EMAIL-ROUTE-02",
-        note: "Internal notification email renders customer email in the HTML body but does not set SMTP `replyTo` header to the customer's address (clicking Reply defaults to `SMTP_FROM`).",
+      assert(capturedMails.length === 2, `Expected 2 emails (internal fallback + ack), got ${capturedMails.length}`);
+      assert(
+        capturedMails[0].to.length === 1 && capturedMails[0].to[0] === CONTACT_EMAIL,
+        `Invalid default did NOT fall back to contact.email (got ${JSON.stringify(capturedMails[0].to)})`
+      );
+
+      // Placeholder default must also fall back to valid contact.email
+      resetCapture();
+      activeConfig = {
+        emailRouting: { default: "[placeholder: configure@example.com]", central: "" },
+        contactEmail: CONTACT_EMAIL,
+      };
+      await sendEnquiryNotifications({
+        referenceCode: "REF-PH-DEF",
+        category: "general",
+        fullName: "Synthetic",
+        email: CUSTOMER_EMAIL,
+        payload: {},
       });
+      assert(capturedMails.length === 2, `Expected 2 emails for placeholder default, got ${capturedMails.length}`);
+      assert(
+        capturedMails[0].to.length === 1 && capturedMails[0].to[0] === CONTACT_EMAIL,
+        "Placeholder default did NOT fall back to contact.email"
+      );
       return {
-        route: "Invalid `default` (audit)",
-        resolution: capturedMails.length === 1 ? "Internal skipped (bug noted)" : formatCaptured(capturedMails[0].to),
+        route: "Invalid/placeholder `default` + valid contact",
+        resolution: formatCaptured(capturedMails[0].to),
         adminCopy: "None",
-        fallback: "See EMAIL-ROUTE-01",
+        fallback: "Used `contact.email`",
+        result: "PASS",
+      };
+    });
+
+    // ── H2. EMAIL-ROUTE-01: Invalid `default` + invalid contact -> safe skip ─
+    await runScenario("fallback:invalid_default_and_invalid_contact_skips_safely", async () => {
+      setSmtpEnv("smtp");
+      resetCapture();
+      activeConfig = {
+        emailRouting: { default: "not-valid-default", central: "" },
+        contactEmail: "[placeholder: bad-contact]",
+      };
+      await sendEnquiryNotifications({
+        referenceCode: "REF-BOTH-BAD",
+        category: "general",
+        fullName: "Synthetic",
+        email: CUSTOMER_EMAIL,
+        payload: {},
+      });
+      assert(capturedMails.length === 1, `Expected 1 email (ack only), got ${capturedMails.length}`);
+      assert(capturedMails[0].to[0] === CUSTOMER_EMAIL, "Only customer ack should be captured");
+      return {
+        route: "Invalid `default` + invalid contact",
+        resolution: "(internal skipped; ack only)",
+        adminCopy: "None",
+        fallback: "Safe skip (0 invalid)",
+        result: "PASS",
+      };
+    });
+
+    // ── H3. EMAIL-ROUTE-01: Valid `default` wins over `contact.email` ────────
+    await runScenario("fallback:valid_default_takes_precedence_over_contact", async () => {
+      setSmtpEnv("smtp");
+      resetCapture();
+      activeConfig = {
+        emailRouting: { default: DEFAULT_EMAIL, central: "" },
+        contactEmail: CONTACT_EMAIL,
+      };
+      await sendEnquiryNotifications({
+        referenceCode: "REF-VALID-DEF",
+        category: "general",
+        fullName: "Synthetic",
+        email: CUSTOMER_EMAIL,
+        payload: {},
+      });
+      assert(capturedMails.length === 2, `Expected 2 emails, got ${capturedMails.length}`);
+      assert(
+        capturedMails[0].to.length === 1 && capturedMails[0].to[0] === DEFAULT_EMAIL,
+        "Valid default did not take precedence over contact.email"
+      );
+      return {
+        route: "Valid `default` (no route)",
+        resolution: formatCaptured(capturedMails[0].to),
+        adminCopy: "None",
+        fallback: "Used `default`",
+        result: "PASS",
+      };
+    });
+
+    // ── I2. EMAIL-ROUTE-02: replyTo normalization & injection rejection ──────
+    await runScenario("replyto:normalized_and_rejects_malicious_inputs", async () => {
+      setSmtpEnv("smtp");
+      activeConfig = {
+        emailRouting: { education: ROUTE_EMAILS.education },
+        contactEmail: CONTACT_EMAIL,
+      };
+
+      // Valid mixed-case with whitespace -> lowercased & trimmed
+      resetCapture();
+      await sendEnquiryNotifications({
+        referenceCode: "REF-RT-OK",
+        category: "education",
+        fullName: "Synthetic",
+        email: "  Customer-Inquiry@Synthetic.Invalid  ",
+        payload: {},
+      });
+      assert(capturedMails.length === 2, "Expected internal + ack for valid replyTo");
+      assert(capturedMails[0].replyTo === CUSTOMER_EMAIL, `replyTo not normalized: ${String(capturedMails[0].replyTo)}`);
+      assert(!capturedMails[0].to.includes(CUSTOMER_EMAIL), "Customer leaked into internal TO");
+      assert(capturedMails[0].cc === undefined && capturedMails[0].bcc === undefined, "Unexpected CC/BCC");
+      assert(capturedMails[1].replyTo === undefined, "replyTo should not be set on customer ack");
+
+      // Missing, invalid, CRLF-injected, and multi-recipient customer emails -> replyTo omitted!
+      const badInputs = [
+        "",
+        "not-an-email",
+        "evil@synthetic.invalid\r\nBcc: victim@synthetic.invalid",
+        "evil@synthetic.invalid\nCc: victim@synthetic.invalid",
+        "one@synthetic.invalid,two@synthetic.invalid",
+        "Name <evil@synthetic.invalid>",
+        "[placeholder: test@synthetic.invalid]",
+      ];
+      for (const bad of badInputs) {
+        resetCapture();
+        await sendEnquiryNotifications({
+          referenceCode: "REF-RT-BAD",
+          category: "education",
+          fullName: "Synthetic",
+          email: bad,
+          payload: {},
+        });
+        assert(capturedMails.length === 1, `Expected 1 internal email only for invalid customer email "${bad}"`);
+        const internal = capturedMails[0];
+        assert(internal.replyTo === undefined, `Malicious/invalid replyTo was NOT rejected: ${JSON.stringify(internal.replyTo)}`);
+        assert(internal.to.length === 1 && internal.to[0] === ROUTE_EMAILS.education, "Internal routing altered by bad customer email");
+        assert(internal.cc === undefined && internal.bcc === undefined, "Bad customer email injected CC/BCC");
+      }
+
+      return {
+        route: "`replyTo` safety & CRLF checks",
+        resolution: formatCaptured(capturedMails[0].to),
+        adminCopy: "None",
+        fallback: "Validated / rejected bad",
         result: "PASS",
       };
     });
