@@ -46,7 +46,18 @@ function maskEmailForLog(addr: string): string {
 }
 
 function isValidEmail(val: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val) && !val.includes("[placeholder]");
+  return (
+    !/[\r\n,;<>]/.test(val) &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val) &&
+    !val.includes("[placeholder]")
+  );
+}
+
+function normalizeSafeEmail(raw: string | null | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!isValidEmail(trimmed)) return undefined;
+  return trimmed.toLowerCase();
 }
 
 async function sleep(ms: number) {
@@ -58,10 +69,12 @@ export async function sendMailSafe(opts: {
   subject: string;
   html: string;
   text: string;
+  replyTo?: string;
   meta?: { kind: string; referenceCode?: string; category?: string };
 }): Promise<{ delivered: boolean; mode: EmailMode }> {
   const mode = getEmailMode();
   const from = process.env.SMTP_FROM || "no-reply@example.com";
+  const safeReplyTo = normalizeSafeEmail(opts.replyTo);
   const rawList = Array.isArray(opts.to) ? opts.to : [opts.to];
   const validTargets = rawList.map((e) => e.trim()).filter(isValidEmail);
   const maskedTargets = validTargets.map(maskEmailForLog);
@@ -114,6 +127,7 @@ export async function sendMailSafe(opts: {
       await transporter.sendMail({
         from,
         to: finalTo,
+        ...(safeReplyTo ? { replyTo: safeReplyTo } : {}),
         subject: finalSubject,
         html: finalHtml,
         text: finalText,
@@ -164,8 +178,15 @@ export async function sendEnquiryNotifications(enquiry: {
 
   const routingMap = settings.emailRouting ?? {};
   const businessRecipient = (routingMap[enquiry.category] || "").trim();
-  const defaultRecipient = (routingMap.default || settings.contact.email || "").trim();
+  const rawDefaultRecipient = (routingMap.default || "").trim();
+  const rawContactRecipient = (settings.contact.email || "").trim();
+  const defaultRecipient = isValidEmail(rawDefaultRecipient)
+    ? rawDefaultRecipient
+    : isValidEmail(rawContactRecipient)
+    ? rawContactRecipient
+    : "";
   const centralRecipient = (routingMap.central || "").trim();
+  const customerReplyTo = normalizeSafeEmail(enquiry.email);
 
   // Deduplicated internal recipients: business-specific (or default fallback) + central admin
   const internalSet = new Set<string>();
@@ -209,6 +230,7 @@ export async function sendEnquiryNotifications(enquiry: {
       subject: `[${brandName}] New ${categoryLabel} (${enquiry.referenceCode})`,
       html: internalHtml,
       text: `New enquiry ${enquiry.referenceCode} (${categoryLabel}) received. View in Admin Panel${siteBase ? `: ${siteBase}/admin/enquiries` : ""}.`,
+      replyTo: customerReplyTo,
       meta: { kind: "internal_notification", referenceCode: enquiry.referenceCode, category: enquiry.category },
     });
   }
