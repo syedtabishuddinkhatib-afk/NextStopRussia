@@ -15,7 +15,7 @@
 | **Instance Type** | **`t3.small`** (`2 vCPU`, `2 GiB RAM`) | Comfortable headroom over our `676 MiB` steady-state Docker caps. |
 | **CPU Credit Mode** | **Standard** *(NOT Unlimited!)* | Avoids unexpected T3 Unlimited burst charges! |
 | **Storage** | **1× `30 GB gp3` EBS root volume, Encrypted (`aws/ebs`)** | Check **"Delete on termination"** carefully (remember off-server backups!). |
-| **Public IPv4** | **Auto-assign public IP: Enable** *(1 IP only)* | Or attach **1** Elastic IP directly to the running instance. **Never** leave unattached Elastic IPs (`$0.005/hr`). |
+| **Public IPv4** | **Stage 1 (Temp testing): Auto-assign public IPv4**<br>**Stage 2 (Before DNS cutover): 1 associated Elastic IP** | Auto-assigned public IPv4 is acceptable for initial temporary testing, **but can change after stop/start**. **Allocate and associate exactly 1 Elastic IP before GoDaddy DNS cutover.** Public IPv4 carries an hourly charge (**`$0.005/hr`** ≈ `$3.60–$3.72/month` for **both** in-use public IPv4/Elastic IPs and unattached Elastic IPs — check AWS Free Plan credit coverage). **Never** leave an Elastic IP unattached. |
 | **IAM Role / AWS Keys** | **None required in app or GitHub** | Zero AWS access keys stored on the server, in `.env`, or in GitHub. |
 | **Excluded Services** | **NO RDS, NO NAT Gateway, NO ALB/NLB, NO EFS, NO ECR, NO Route 53** | PostgreSQL stays inside Docker Compose; images travel via `scp`. |
 
@@ -36,7 +36,24 @@ Create a new Security Group named e.g. `nextstoprussia-web-sg`:
 
 ---
 
-## 3. EC2 Key Pair & SSH Procedure (Windows PowerShell)
+## 3. Public IPv4 & Elastic IP Strategy (Zero Unattached IPs)
+
+> **Important:** Do **not** allocate or attach any AWS IP addresses until you are ready to launch the instance.
+
+1. **Initial temporary testing (pre-DNS):**
+   - Launching with **Auto-assign public IP: Enable** is fine for temporary SSH/SCP setup, Docker deployment, one-time seeding, and SSH health checks.
+   - **Limitation:** An auto-assigned public IPv4 is **ephemeral** — it **can change after stopping and starting** the EC2 instance (and will change if replaced/terminated). **Never** point GoDaddy production DNS to an auto-assigned IPv4.
+2. **Required before GoDaddy DNS cutover (static IP):**
+   - In **EC2 → Network & Security → Elastic IPs**, allocate **1** Elastic IPv4 address in `ap-south-1` and **immediately associate it** with your running `t3.small` instance (this replaces the temporary auto-assigned IPv4).
+   - After association, update your local SSH/SCP target IP to the new Elastic IP and confirm `ssh` access still works.
+   - Point GoDaddy's `A` record (`@`) **only** to this associated Elastic IP.
+3. **Public IPv4 cost awareness (`$0.005/hr`):**
+   - AWS charges **`$0.005/hour`** per public IPv4 address (approx. `$3.60/month` for 720 hrs, `$3.72/month` for 744 hrs) — including in-use public IPv4 addresses, associated Elastic IPs, and unattached Elastic IPs. Verify coverage against your AWS Free Plan credits in Billing & Cost Management.
+   - **Never leave an Elastic IP unattached.** If you ever terminate the instance permanently, disassociate and **release** the Elastic IP immediately to avoid ongoing idle charges.
+
+---
+
+## 4. EC2 Key Pair & SSH Procedure (Windows PowerShell)
 
 1. During EC2 launch, create a new **`ed25519`** `.pem` key pair (e.g., `nextstoprussia-ec2.pem`) and store it safely outside any Git repository (e.g., `C:\Users\<You>\.ssh\nextstoprussia-ec2.pem`).
 2. Restrict file permissions on Windows (required by OpenSSH):
@@ -50,7 +67,7 @@ Create a new Security Group named e.g. `nextstoprussia-web-sg`:
 
 ---
 
-## 4. Bootstrap Fresh Ubuntu Server (Swap + Docker + Node.js + UFW)
+## 5. Bootstrap Fresh Ubuntu Server (Swap + Docker + Node.js + UFW)
 
 On the EC2 server:
 ```bash
@@ -79,7 +96,7 @@ exit
 
 ---
 
-## 5. Build, Download & Transfer AMD64 Image Artifact (Zero Compiling on EC2!)
+## 6. Build, Download & Transfer AMD64 Image Artifact (Zero Compiling on EC2!)
 
 1. On GitHub → **Actions** → **AWS AMD64 Image Artifact** → **Run workflow** (`target_ref: main`, `image_tag: prod`).
 2. Wait for green completion (builds `linux/amd64`, scans `/app` for secrets, verifies Prisma/Sharp/migrations, runs full disposable Compose check, exports `.tar.gz` + `.sha256`, **3-day retention**).
@@ -93,7 +110,7 @@ exit
 
 ---
 
-## 6. Configure Private `.env` (Never Commit!)
+## 7. Configure Private `.env` (Never Commit!)
 
 On EC2:
 ```bash
@@ -120,7 +137,9 @@ Set conservative **30 GB** & **pre-DNS** values:
 
 ---
 
-## 7. Deploy, Seed (First Time Only) & Verify
+## 8. Deploy, Seed & Run SSH Health Checks (Pre-DNS — No Admin Login Yet)
+
+All pre-DNS verification runs over **SSH only**:
 
 ```bash
 cd ~/nextstoprussia
@@ -129,15 +148,24 @@ cd ~/nextstoprussia
 # First-time empty DB setup ONLY (do NOT re-run after deleting demo content!):
 docker compose exec app node /app/prisma/seed.cjs
 
-# Run health, memory, swap, disk, PG, backup, and latency checks:
+# Run health, memory, swap, disk, PG, backup, and latency checks over SSH:
 ./deploy/health-monitor.sh
+
+# Optional local HTTP check from inside the server (no credentials, no /admin login):
+curl -I http://127.0.0.1/
 ```
 
-After verifying healthy, remove the uploaded `.tar.gz` archive to keep disk clean, log in to `/admin`, **immediately change the initial Super Admin password**, and configure `/admin/settings` (`default` + `contact.email` = your chosen Gmail inbox; leave `central` and all 11 vertical routes blank if using one inbox initially).
+After verifying the stack is healthy via SSH, remove the uploaded `.tar.gz` archive to keep disk clean:
+```bash
+rm -f ~/nextstoprussia/deploy/artifacts/nextstoprussia-app-*-amd64.tar.gz
+```
+
+> **SECURITY RULE — Do NOT log into `/admin` over HTTP:**
+> Do **not** enter the Super Admin email, initial password, or any credentials while `SITE_DOMAIN=":80"` or on plain `http://<IP>/admin`. Credentials sent over HTTP are unencrypted (and production `NODE_ENV="production"` session cookies set `Secure`, so browser authentication requires HTTPS). Complete **Section 10 (Elastic IP → GoDaddy DNS → Caddy HTTPS)** and **verify HTTPS** first before signing into `/admin`.
 
 ---
 
-## 8. Conservative `30 GB gp3` Storage Calculation
+## 9. Conservative `30 GB gp3` Storage Calculation
 
 | Component | Realistic Active | Worst-Case Capped |
 | :--- | :--- | :--- |
@@ -163,12 +191,38 @@ After verifying healthy, remove the uploaded `.tar.gz` archive to keep disk clea
 
 ---
 
-## 9. Recommended Cron Jobs & Cutover
+## 10. Static Elastic IP, GoDaddy DNS, HTTPS Verification & First Admin Login
+
+Follow these steps **in exact order** (detailed DNS instructions in [GODADDY_DNS_GUIDE.md](GODADDY_DNS_GUIDE.md)):
+
+1. **Attach 1 Elastic IP** (required before DNS cutover): Allocate one Elastic IP in `ap-south-1` and immediately associate it with your running `t3.small` instance (never leave an Elastic IP unattached; note the `$0.005/hr` public IPv4 charge).
+2. **Update GoDaddy DNS:** Only after the Elastic IP is associated, create/update `A` (`@` → `<ASSOCIATED_ELASTIC_IP>`) and `CNAME` (`www` → `@`). Do **not** modify `MX`, `TXT`, `SPF`, `DKIM`, `DMARC`, or nameservers.
+3. **Wait for DNS propagation & verify:** Confirm `nslookup nextstoprussia.in` and `nslookup www.nextstoprussia.in` return your exact Elastic IP.
+4. **Enable Caddy HTTPS:** On EC2 via SSH, update `.env` to `SITE_DOMAIN="nextstoprussia.in"` (keeping `EMAIL_MODE="test"` initially), optionally uncomment the `www.{$SITE_DOMAIN}` redirect block in `Caddyfile`, and recreate Caddy:
+   ```bash
+   docker compose up -d --no-build --no-deps caddy
+   ```
+5. **Verify HTTPS before entering ANY credentials:**
+   ```bash
+   curl -I http://nextstoprussia.in/      # Expect HTTP -> HTTPS redirect (308/301)
+   curl -I https://nextstoprussia.in/     # Expect valid Let's Encrypt TLS + 200 OK
+   docker compose logs --tail=50 caddy    # Confirm certificate obtained without errors
+   ```
+   Open `https://nextstoprussia.in/` in a browser and confirm the padlock/trusted certificate icon with **no browser security warnings**.
+6. **First Administrator Login (HTTPS only):**
+   - Navigate to **`https://nextstoprussia.in/admin`** (never HTTP).
+   - Sign in with the initial Super Admin account and **immediately change the password**.
+   - Open **`https://nextstoprussia.in/admin/settings`**:
+     - Set **Canonical Site Domain** to `https://nextstoprussia.in` (no trailing slash).
+     - Configure email routing (`default` + `contact.email` = your chosen Gmail inbox; leave `central` and all 11 vertical routes blank if using one inbox initially), while keeping `EMAIL_MODE="test"` until you approve live email testing.
+     - Save and confirm the settings save cleanly with no warnings.
+
+---
+
+## 11. Recommended Cron Jobs
 
 ```cron
 */15 * * * * cd /home/ubuntu/nextstoprussia && ./deploy/health-monitor.sh >> /var/log/nsr-health.log 2>&1
 0 */6 * * * cd /home/ubuntu/nextstoprussia && ./deploy/check-disk.sh >> /var/log/nsr-disk.log 2>&1
 0 3 * * * cd /home/ubuntu/nextstoprussia && ./deploy/backup.sh ./backups >> /var/log/nsr-backup.log 2>&1
 ```
-
-**Final DNS & HTTPS Cutover:** Follow [GODADDY_DNS_GUIDE.md](GODADDY_DNS_GUIDE.md) ONLY after verifying the site works cleanly on HTTP (`:80`), then switch `SITE_DOMAIN="nextstoprussia.in"` and recreate Caddy (`docker compose up -d --no-build --no-deps caddy`).

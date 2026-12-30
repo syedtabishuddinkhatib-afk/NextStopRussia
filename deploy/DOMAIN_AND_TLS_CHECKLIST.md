@@ -9,7 +9,8 @@
 - **Planned production domain:** `nextstoprussia.in` (GoDaddy — see [GODADDY_DNS_GUIDE.md](GODADDY_DNS_GUIDE.md)).
 - [ ] Keep canonical host configurable via `.env` (`SITE_DOMAIN`, `APP_URL`) and `/admin/settings`. Do **not** hardcode `nextstoprussia.in` in application source code.
 - [ ] Choose canonical host: apex (`https://nextstoprussia.in`) **recommended** (optional `www.{$SITE_DOMAIN}` redirect in `Caddyfile`).
-- [ ] Only **after** the EC2 server exists with its static public IPv4, configure GoDaddy DNS (`A` `@` → `<FUTURE_HOSTING_STATIC_PUBLIC_IP>`, `CNAME` `www` → `@`). **Do NOT modify `MX`, `TXT`, `SPF`, `DKIM`, `DMARC`, or nameservers.**
+- [ ] **Static IP prerequisite:** Auto-assigned public IPv4 is suitable for temporary pre-DNS testing only (it **can change after stop/start**). Allocate and associate **1 Elastic IP** before GoDaddy DNS cutover (`$0.005/hr` public IPv4 charge; **never** leave an Elastic IP unattached).
+- [ ] Only **after** the EC2 server exists with its **associated Elastic IP**, configure GoDaddy DNS (`A` `@` → `<ASSOCIATED_ELASTIC_IP>`, `CNAME` `www` → `@`). **Do NOT modify `MX`, `TXT`, `SPF`, `DKIM`, `DMARC`, or nameservers.**
 - [ ] Verify Security Group & UFW allow inbound **`80/tcp`** (ACME HTTP-01 challenge + HTTP→HTTPS redirect) and **`443/tcp`** (HTTPS). **Keep `5432` and `3000` blocked externally.**
 
 ---
@@ -24,7 +25,7 @@ NODE_ENV="production"
 ```
 
 - **Optional `www` redirect:** Uncomment the `www.{$SITE_DOMAIN} { redir https://{$SITE_DOMAIN}{uri} permanent }` block in `Caddyfile` **only after** DNS for both apex and `www` resolves to the server.
-- **Admin Panel Canonical Domain:** In `/admin` → **Site Settings → SEO**, update **Canonical Site Domain** to `https://nextstoprussia.in` (no trailing slash).
+- **HTTPS gate before Admin login:** Do **not** log into `/admin` over HTTP (`:80`). Only **after** Caddy successfully provisions TLS and HTTPS is verified in Section 3, sign into **`https://nextstoprussia.in/admin`**, immediately change the initial Super Admin password, set **Canonical Site Domain** to `https://nextstoprussia.in` (no trailing slash), and configure email routing.
 
 ---
 

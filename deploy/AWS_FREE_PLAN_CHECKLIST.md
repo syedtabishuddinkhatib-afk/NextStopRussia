@@ -58,5 +58,7 @@ Use manual GitHub Actions workflow **`.github/workflows/aws-amd64-image-artifact
 - Keep **CPU credit mode = Standard** (never Unlimited) on `t3.small`.
 - Confirm active Free Plan credits (`>= $100`) and expiration date in **AWS Billing & Cost Management**.
 - Set AWS Budgets email alerts (`$1`, `$10`, `$50` — first 2 budgets are free).
-- Attach **1** public IPv4 only; **never** leave unattached Elastic IPs (`$0.005/hr`).
+- Auto-assigned public IPv4 is acceptable for initial temporary testing, **but can change after stop/start** — allocate and associate **1 Elastic IP** before GoDaddy DNS cutover.
+- Public IPv4 carries an hourly charge (**`$0.005/hr`** ≈ `$3.60–$3.72/month`, whether in-use or unattached — check Free Plan credit coverage). **Never** leave an Elastic IP unattached; release it immediately if the instance is permanently terminated.
+- **HTTPS-only Admin login:** Keep pre-DNS setup strictly SSH-based; perform first `/admin` login, initial password change, and email settings configuration only **after** GoDaddy DNS points to the Elastic IP and Caddy HTTPS is verified.
 - **Strictly excluded:** RDS, NAT Gateway, ALB/NLB, EFS, ECR, Route 53 Hosted Zones, Windows AMIs, paid CloudWatch alarms.
