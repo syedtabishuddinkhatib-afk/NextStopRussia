@@ -23,7 +23,7 @@
 }
 
 # Optional WWW -> apex redirect (uncomment ONLY once DNS A/CNAME records for both
-# yourdomain.com and www.yourdomain.com point to this server):
-# www.yourdomain.com {
-# 	redir https://yourdomain.com{uri} permanent
+# @ and www point to this server AND SITE_DOMAIN is a bare domain, not :80):
+# www.{$SITE_DOMAIN} {
+# 	redir https://{$SITE_DOMAIN}{uri} permanent
 # }

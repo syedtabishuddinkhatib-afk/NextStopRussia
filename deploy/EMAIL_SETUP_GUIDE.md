@@ -18,14 +18,14 @@
 
 ```env
 EMAIL_MODE="test"
-EMAIL_TEST_RECIPIENT="your-own-test-inbox@yourdomain.com"
+EMAIL_TEST_RECIPIENT="<your-own-test-inbox>"
 
-SMTP_HOST="smtp.your-provider.com"
+SMTP_HOST="smtp.gmail.com"
 SMTP_PORT="587"
 SMTP_SECURE="false"          # "true" for port 465 SSL, "false" for port 587 STARTTLS
-SMTP_USER="smtp-username"
-SMTP_PASS="smtp-password-or-api-key"
-SMTP_FROM="no-reply@yourdomain.com"
+SMTP_USER="<your-full-gmail-address>"
+SMTP_PASS="<16-char-google-app-password>"  # NOT your normal Google password!
+SMTP_FROM="NextStopRussia <<your-full-gmail-address>>"
 ```
 
 Compatible providers (standard SMTP, zero vendor lock-in):
@@ -61,16 +61,15 @@ Validation rejects malformed email addresses when saving settings, and `[placeho
 
 ## 4. Safe Testing Procedure (Before Going Live)
 
-1. Set `EMAIL_MODE="test"` and `EMAIL_TEST_RECIPIENT="you@yourdomain.com"` in `.env`, plus SMTP credentials.
+1. Set `EMAIL_MODE="test"` and `EMAIL_TEST_RECIPIENT="<your-test-inbox>"` in `.env`, plus Gmail SMTP credentials (App Password only).
 2. Recreate the `app` container (`docker compose up -d --no-build --no-deps app`).
 3. Confirm **`/admin` → Site Settings** shows badge: **`Safe Test Mode (diverted to EMAIL_TEST_RECIPIENT)`**.
 4. Submit one test enquiry per business vertical using a disposable test email address.
 5. Verify in `EMAIL_TEST_RECIPIENT`:
    - Both internal notification (`[TEST] [Brand] New ...`) and acknowledgement (`[TEST] Thank you for contacting ...`) arrive.
-   - Brand name, primary color, legal company name, reference code, and canonical website link render accurately.
+   - Brand name, primary color, legal company name, reference code, and canonical website link (`https://nextstoprussia.in` once configured) render accurately.
    - No customer message leaks into `docker compose logs app`.
-6. Test DNS authentication before flipping to live:
-   - Configure **SPF**, **DKIM**, and **DMARC** records for `yourdomain.com` with your email provider.
+6. When later migrating from personal Gmail to a branded `@nextstoprussia.in` sender, configure **SPF**, **DKIM**, and **DMARC** records for `nextstoprussia.in` with your email provider.
 7. Only after testing succeeds, change `EMAIL_MODE="smtp"` and recreate `app`.
 
 ---
