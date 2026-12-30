@@ -1,0 +1,65 @@
+name: Gmail SMTP Smoke Test
+
+# Manual trigger ONLY — never runs on push, pull_request, pull_request_target, or schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Branch, tag, or commit SHA to test (defaults to email-domain-preparation)'
+        required: true
+        default: 'email-domain-preparation'
+        type: string
+      send_test_email:
+        description: 'Send ONE synthetic test email to EMAIL_TEST_RECIPIENT (false = auth-only verify)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gmail-smtp-smoke-test
+  cancel-in-progress: false
+
+jobs:
+  smtp-smoke-test:
+    name: Verify Gmail SMTP (EMAIL_MODE=test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout selected application ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies (no DB, no Docker)
+        run: |
+          npm ci
+          npx prisma generate --schema=prisma/schema.postgresql.prisma
+
+      # Runs with ZERO repository secrets attached
+      - name: Offline non-secret email safety self-test
+        run: npx tsx .github/scripts/gmail-smtp-smoke-test.ts --self-test
+
+      # Secrets are scoped EXCLUSIVELY to this single step and never printed or written to disk
+      - name: Run Gmail SMTP smoke test
+        env:
+          EMAIL_MODE: 'test'
+          SMTP_HOST: 'smtp.gmail.com'
+          SMTP_PORT: '587'
+          SMTP_SECURE: 'false'
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          SMTP_FROM: ${{ secrets.SMTP_FROM }}
+          EMAIL_TEST_RECIPIENT: ${{ secrets.EMAIL_TEST_RECIPIENT }}
+          SEND_TEST_EMAIL: ${{ inputs.send_test_email }}
+        run: npx tsx .github/scripts/gmail-smtp-smoke-test.ts

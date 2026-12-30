@@ -15,7 +15,7 @@ export function getEmailMode(): EmailMode {
   return isSmtpConfigured() ? "smtp" : "log";
 }
 
-function getTransporter() {
+export function getTransporter() {
   if (!process.env.SMTP_HOST) return null;
   return nodemailer.createTransport({
     host: process.env.SMTP_HOST,
