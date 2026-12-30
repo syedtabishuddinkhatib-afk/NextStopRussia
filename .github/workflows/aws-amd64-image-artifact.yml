@@ -87,17 +87,23 @@ jobs:
         run: |
           docker version
           docker compose version
+          # docker-compose.yml references `env_file: - .env`, so create a disposable
+          # CI-only .env solely for config validation and delete it before `docker build`.
+          trap 'rm -f .env' EXIT
+          touch .env
           docker compose $DC_FILES config --quiet
           echo "PASS: docker-compose.yml validated."
 
       - name: Build linux/amd64 production Docker image
         run: |
+          echo "Building target ref commit: $(git rev-parse HEAD)"
           docker build \
             --platform linux/amd64 \
             --tag nextstoprussia-app:artifact \
             --tag nextstoprussia-app:latest \
             --progress=plain \
             .
+          echo "Platform: $(docker image inspect nextstoprussia-app:artifact --format '{{.Os}}/{{.Architecture}}')"
           docker images nextstoprussia-app:artifact --format "Unpacked size: {{.Size}}"
 
       - name: Security audit built image (no .env, secrets, DBs, or keys)
@@ -199,7 +205,12 @@ jobs:
           gzip -t "./out-artifact/${ARCHIVE_NAME}"
           (cd ./out-artifact && sha256sum -c "${ARCHIVE_NAME}.sha256")
           ls -lh ./out-artifact/
+          echo "=== ARTIFACT SHA-256 ==="
           cat "./out-artifact/${ARCHIVE_NAME}.sha256"
+          echo "=== ARCHIVE SIZE (bytes) ==="
+          stat -c '%s %n' "./out-artifact/${ARCHIVE_NAME}"
+          echo "=== COMMIT SHA ==="
+          git rev-parse HEAD
           {
             echo "### AWS AMD64 Image Artifact Ready"
             echo "- Archive: \`${ARCHIVE_NAME}\`"
