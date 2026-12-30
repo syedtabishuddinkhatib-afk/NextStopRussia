@@ -46,3 +46,6 @@ jobs:
 
       - name: Run zero-outbound email routing validation suite
         run: npx tsx .github/scripts/validate-email-routing.ts
+
+      - name: Run Admin Settings handler & email validation regression tests
+        run: npx tsx .github/scripts/validate-admin-email-settings.ts

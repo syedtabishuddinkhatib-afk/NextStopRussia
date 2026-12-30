@@ -1,6 +1,7 @@
 import nodemailer from "nodemailer";
 import { getBranding, getSiteSettings } from "./data";
 import { getEnquiryCategoryLabel } from "./constants";
+import { isValidStrictEmail, normalizeSafeEmail } from "./email-validation";
 
 export type EmailMode = "smtp" | "test" | "log";
 
@@ -46,18 +47,7 @@ function maskEmailForLog(addr: string): string {
 }
 
 function isValidEmail(val: string): boolean {
-  return (
-    !/[\r\n,;<>]/.test(val) &&
-    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val) &&
-    !val.includes("[placeholder]")
-  );
-}
-
-function normalizeSafeEmail(raw: string | null | undefined): string | undefined {
-  if (!raw) return undefined;
-  const trimmed = raw.trim();
-  if (!isValidEmail(trimmed)) return undefined;
-  return trimmed.toLowerCase();
+  return isValidStrictEmail(val);
 }
 
 async function sleep(ms: number) {
