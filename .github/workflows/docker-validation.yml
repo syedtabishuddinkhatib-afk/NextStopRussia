@@ -364,6 +364,46 @@ jobs:
             exit 1
           fi
           echo "PASS: One-shot migrate deploy, status, idempotency, and clean app startup verified."
+
+          echo "=== Phase 5.1 Scenario A: verify table, FK, and index counts ==="
+          TBL_CNT=$(docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name <> '_prisma_migrations';" | tr -d '[:space:]')
+          FK_CNT=$(docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT COUNT(*) FROM information_schema.table_constraints WHERE table_schema='public' AND constraint_type='FOREIGN KEY';" | tr -d '[:space:]')
+          IDX_CNT=$(docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT COUNT(*) FROM pg_indexes WHERE schemaname='public' AND tablename <> '_prisma_migrations';" | tr -d '[:space:]')
+          echo "Scenario A: tables=${TBL_CNT} fks=${FK_CNT} indexes=${IDX_CNT}"
+          if [[ "$TBL_CNT" -ne 29 || "$FK_CNT" -ne 12 ]]; then
+            echo "FAIL: Unexpected Scenario A schema counts (expected 29 tables, 12 FKs)."
+            exit 1
+          fi
+
+          echo "=== Phase 5.1 Scenario B: simulate pre-Phase-4 db push DB & baseline resolve ==="
+          SIM_DB="ci_dbpush_sim"
+          SIM_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${SIM_DB}?schema=public"
+          docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "DROP DATABASE IF EXISTS ${SIM_DB};"
+          docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "CREATE DATABASE ${SIM_DB};"
+          docker compose $DC_FILES run --rm --no-deps -e "DATABASE_URL=${SIM_URL}" migrate \
+            node ./node_modules/prisma/build/index.js db push --skip-generate
+          docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$SIM_DB" -v ON_ERROR_STOP=1 \
+            -c "INSERT INTO \"BusinessVertical\" (id, slug, name, \"shortDescription\", description, \"routePath\", \"enquiryCategory\", \"updatedAt\") VALUES ('p5-sentinel', 'phase5-sentinel', 'Sentinel', 'Test', 'Test', '/sentinel', 'general', NOW());"
+          docker compose $DC_FILES run --rm --no-deps -e "DATABASE_URL=${SIM_URL}" migrate \
+            node ./node_modules/prisma/build/index.js migrate diff --from-url "$SIM_URL" --to-schema-datamodel prisma/schema.prisma --exit-code
+          echo "PASS: Scenario B schema matches baseline with ZERO drift."
+          docker compose $DC_FILES run --rm --no-deps -e "DATABASE_URL=${SIM_URL}" migrate \
+            node ./node_modules/prisma/build/index.js migrate resolve --applied 0_init
+          SIM_STATUS=$(docker compose $DC_FILES run --rm --no-deps -e "DATABASE_URL=${SIM_URL}" migrate \
+            node ./node_modules/prisma/build/index.js migrate status 2>&1)
+          echo "$SIM_STATUS"
+          if ! echo "$SIM_STATUS" | grep -q "Database schema is up to date"; then
+            echo "FAIL: Scenario B migrate status not up to date!"
+            exit 1
+          fi
+          SENTINEL=$(docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$SIM_DB" -Atc "SELECT slug FROM \"BusinessVertical\" WHERE id='p5-sentinel';" | tr -d '[:space:]')
+          if [[ "$SENTINEL" != "phase5-sentinel" ]]; then
+            echo "FAIL: Scenario B sentinel row lost!"
+            exit 1
+          fi
+          docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "DROP DATABASE IF EXISTS ${SIM_DB};"
+          echo "PASS: Scenario B baseline resolve preserved existing data with zero drift."
+          echo "PHASE5_MIGRATIONS=A:${TBL_CNT}t/${FK_CNT}fk/${IDX_CNT}idx,B:PASS" >> "$GITHUB_ENV"
           echo "PHASE4_MIGRATE=PASS" >> "$GITHUB_ENV"
 
       # ── 12a. Register CI hostname ─────────────────────────────────────────────
@@ -1354,11 +1394,116 @@ jobs:
           echo "PASS: Rollback preserved uploads, DB, Caddy certs, and .env."
 
           echo "=== Testing deploy/health-monitor.sh ==="
-          COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/health-monitor.sh
+          BACKUP_DIR=./ci-backups-test COMPOSE_FILE="docker-compose.yml:.github/docker-compose.ci-override.yml" bash ./deploy/health-monitor.sh
           echo "PASS: Host & stack health monitor returned OK."
           docker rmi nextstoprussia-app:previous || true
           echo "PHASE4_ROLLBACK_MONITOR=PASS" >> "$GITHUB_ENV"
           echo "::notice title=Phase4-Checks::migrate=${PHASE4_MIGRATE:-FAIL} backup_guards=${PHASE4_BACKUP_GUARDS:-FAIL} rollback_monitor=PASS"
+
+      # ── 20c. Phase 5 Security, RBAC, Email Privacy & Multi-Vertical Checks ───
+      - name: Phase 5 security, RBAC, email log privacy, and CMS CRUD checks
+        if: ${{ github.event.inputs.skip_functional_tests != 'true' }}
+        run: |
+          COOKIE_JAR="/tmp/ci_cookies.txt"
+          LOW_JAR="/tmp/ci_enq_mgr_cookies.txt"
+
+          echo "=== Non-root container check ==="
+          APP_UID=$(docker compose $DC_FILES exec -T app id -u | tr -d '[:space:]')
+          echo "app container UID: ${APP_UID}"
+          if [[ "$APP_UID" == "0" ]]; then
+            echo "FAIL: app container is running as root!"
+            exit 1
+          fi
+
+          echo "=== Unauthenticated access & traversal protection ==="
+          UNAUTH_DASH=$(curl -sk -o /dev/null -w "%{http_code}" "${CI_BASE}/api/admin/dashboard")
+          UNAUTH_PROD=$(curl -sk -X POST -H "Content-Type: application/json" -d '{}' -o /dev/null -w "%{http_code}" "${CI_BASE}/api/admin/products")
+          TRAVERSAL=$(curl -sk --path-as-is -b "$COOKIE_JAR" -o /dev/null -w "%{http_code}" "${CI_BASE}/api/admin/enquiries/attachment/..%2F..%2Fetc%2Fpasswd")
+          echo "Unauth dashboard=${UNAUTH_DASH} unauth product POST=${UNAUTH_PROD} traversal=${TRAVERSAL}"
+          if [[ "$UNAUTH_DASH" != "401" || "$UNAUTH_PROD" != "401" ]]; then
+            echo "FAIL: Unauthenticated admin API did not return 401!"
+            exit 1
+          fi
+          if [[ "$TRAVERSAL" == "200" ]]; then
+            echo "FAIL: Path traversal returned 200!"
+            exit 1
+          fi
+
+          echo "=== Production CSP header check (no unsafe-eval) ==="
+          CSP_HEADER=$(curl -skI "${CI_BASE}/" | grep -i '^content-security-policy:' || true)
+          echo "$CSP_HEADER"
+          if echo "$CSP_HEADER" | grep -q "unsafe-eval"; then
+            echo "FAIL: Production CSP still contains unsafe-eval!"
+            exit 1
+          fi
+
+          echo "=== Email PII log-redaction check ==="
+          if docker compose $DC_FILES logs --no-color app 2>&1 | grep -q "ci-enquiry@ci.invalid"; then
+            echo "FAIL: Customer enquiry email leaked into app container logs!"
+            exit 1
+          fi
+          echo "PASS: Customer email address not present in app logs."
+
+          echo "=== RBAC & session-revocation check (Enquiry Manager) ==="
+          ENQ_ROLE_ID=$(docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT id FROM \"Role\" WHERE slug='enquiry_manager' LIMIT 1;" | tr -d '[:space:]')
+          CREATED_LOW=$(curl -sk -b "$COOKIE_JAR" -X POST "${CI_BASE}/api/admin/users" \
+            -H "Content-Type: application/json" \
+            -d "{\"email\":\"ci-enqmgr@ci.invalid\",\"name\":\"CI Enquiry Mgr\",\"password\":\"CiLowPrivPass1!\",\"roleId\":\"${ENQ_ROLE_ID}\"}" \
+            -w "\n%{http_code}")
+          LOW_CODE=$(echo "$CREATED_LOW" | tail -1)
+          LOW_ID=$(echo "$CREATED_LOW" | head -n -1 | python3 -c "import sys,json; print(json.load(sys.stdin).get('item',{}).get('id',''))" 2>/dev/null || echo "")
+          echo "Created enquiry_manager user HTTP=${LOW_CODE} id=${LOW_ID}"
+          if [[ "$LOW_CODE" != "201" || -z "$LOW_ID" ]]; then
+            echo "FAIL: Could not create enquiry_manager test user."
+            exit 1
+          fi
+          docker compose $DC_FILES exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" \
+            -c "UPDATE \"User\" SET \"mustChangePassword\" = false WHERE id = '${LOW_ID}';"
+          LOW_LOGIN=$(curl -sk -c "$LOW_JAR" -X POST "${CI_BASE}/api/auth/login" \
+            -H "Content-Type: application/json" \
+            -d '{"email":"ci-enqmgr@ci.invalid","password":"CiLowPrivPass1!"}' \
+            -o /dev/null -w "%{http_code}")
+          LOW_ENQ=$(curl -sk -b "$LOW_JAR" -o /dev/null -w "%{http_code}" "${CI_BASE}/api/admin/enquiries")
+          LOW_SET=$(curl -sk -b "$LOW_JAR" -o /dev/null -w "%{http_code}" "${CI_BASE}/api/admin/settings")
+          echo "enquiry_manager login=${LOW_LOGIN} enquiries=${LOW_ENQ} settings=${LOW_SET}"
+          if [[ "$LOW_LOGIN" != "200" || "$LOW_ENQ" != "200" || "$LOW_SET" != "403" ]]; then
+            echo "FAIL: RBAC enforcement check failed!"
+            exit 1
+          fi
+          # Deactivate user -> session must be revoked immediately (HTTP 401)
+          curl -sk -b "$COOKIE_JAR" -X PATCH "${CI_BASE}/api/admin/users" \
+            -H "Content-Type: application/json" \
+            -d "{\"id\":\"${LOW_ID}\",\"isActive\":false}" -o /dev/null
+          AFTER_DEACT=$(curl -sk -b "$LOW_JAR" -o /dev/null -w "%{http_code}" "${CI_BASE}/api/admin/enquiries")
+          echo "enquiry_manager after deactivation=${AFTER_DEACT}"
+          if [[ "$AFTER_DEACT" != "401" ]]; then
+            echo "FAIL: Deactivated user session was not revoked (${AFTER_DEACT})!"
+            exit 1
+          fi
+          rm -f "$LOW_JAR"
+
+          echo "=== Dynamic branding, About Us, and catalog admin endpoints ==="
+          for EP in "/api/admin/branding" "/api/admin/pages" "/api/admin/records/universities" "/api/admin/records/courses" "/api/admin/records/travel-packages" "/api/admin/records/guide-profiles"; do
+            CODE=$(curl -sk -b "$COOKIE_JAR" -o /dev/null -w "%{http_code}" "${CI_BASE}${EP}")
+            echo "  GET ${EP} -> ${CODE}"
+            if [[ "$CODE" != "200" ]]; then
+              echo "FAIL: Admin endpoint ${EP} returned ${CODE}."
+              exit 1
+            fi
+          done
+
+          echo "=== Email routing validation check ==="
+          BAD_ROUTE=$(curl -sk -b "$COOKIE_JAR" -X PUT "${CI_BASE}/api/admin/settings" \
+            -H "Content-Type: application/json" \
+            -d '{"emailRouting":{"education":"not-an-email"}}' -o /dev/null -w "%{http_code}")
+          echo "Invalid emailRouting status: ${BAD_ROUTE}"
+          if [[ "$BAD_ROUTE" != "400" ]]; then
+            echo "FAIL: Invalid emailRouting address was accepted (${BAD_ROUTE})!"
+            exit 1
+          fi
+
+          echo "PASS: All Phase 5 security, RBAC, email privacy, and CMS endpoint checks passed."
+          echo "::notice title=Phase5-Checks::migrations=${PHASE5_MIGRATIONS:-na} uid=${APP_UID} unauth=${UNAUTH_DASH}/${UNAUTH_PROD} rbac=403 revoke=${AFTER_DEACT} csp_no_eval=PASS mail_pii_redacted=PASS bad_route=${BAD_ROUTE}"
 
       # ── 21. Memory and resource report ────────────────────────────────────────
       - name: Capture resource usage report

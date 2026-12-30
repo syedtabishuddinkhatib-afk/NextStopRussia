@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
-import { logActivity, requireApiAuth } from "@/lib/auth";
+import { attachSessionCookie, createSession, logActivity, requireApiAuth } from "@/lib/auth";
 import { hashPassword, validatePasswordStrength, verifyPassword } from "@/lib/security";
 
 const schema = z.object({
@@ -33,21 +33,31 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "New password must be different from your current password." }, { status: 400 });
   }
 
-  await prisma.user.update({
-    where: { id: user.id },
-    data: {
-      passwordHash: hashPassword(parsed.data.newPassword),
-      mustChangePassword: false,
-    },
-  });
+  await prisma.$transaction([
+    prisma.user.update({
+      where: { id: user.id },
+      data: {
+        passwordHash: hashPassword(parsed.data.newPassword),
+        mustChangePassword: false,
+        resetTokenHash: null,
+        resetTokenExpiresAt: null,
+      },
+    }),
+    // Revoke all existing sessions (forces other devices to re-authenticate)
+    prisma.session.deleteMany({ where: { userId: user.id } }),
+  ]);
+
+  const { token, expiresAt } = await createSession(user.id, req);
 
   await logActivity({
     userId: user.id,
     action: "password_changed",
     entityType: "user",
     entityId: user.id,
-    summary: `${user.email} updated their password`,
+    summary: `${user.email} updated their password (existing sessions revoked)`,
   });
 
-  return NextResponse.json({ ok: true });
+  const res = NextResponse.json({ ok: true });
+  attachSessionCookie(res, token, expiresAt);
+  return res;
 }

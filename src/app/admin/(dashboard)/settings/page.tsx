@@ -8,6 +8,7 @@ import type { SiteSettingsData } from "@/lib/data";
 export default function SettingsAdminPage() {
   const [settings, setSettings] = useState<SiteSettingsData | null>(null);
   const [smtpConfigured, setSmtpConfigured] = useState(false);
+  const [emailMode, setEmailMode] = useState<"smtp" | "test" | "log">("log");
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
 
@@ -17,6 +18,7 @@ export default function SettingsAdminPage() {
       .then((d) => {
         setSettings(d.settings);
         setSmtpConfigured(Boolean(d.smtpConfigured));
+        if (d.emailMode) setEmailMode(d.emailMode);
       });
   }, []);
 
@@ -76,12 +78,38 @@ export default function SettingsAdminPage() {
       <div className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-bold text-slate-900 flex items-center gap-2"><Mail className="h-4 w-4" /> Business-Specific Enquiry Email Routing</h2>
-          <span className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${smtpConfigured ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800"}`}>
+          <span className={`inline-flex items-center gap-1 rounded-full px-3 py-1 text-[11px] font-semibold ${emailMode === "smtp" ? "bg-emerald-50 text-emerald-700" : emailMode === "test" ? "bg-blue-50 text-blue-700" : "bg-amber-50 text-amber-800"}`}>
             {smtpConfigured ? <ShieldCheck className="h-3.5 w-3.5" /> : <AlertTriangle className="h-3.5 w-3.5" />}
-            {smtpConfigured ? "SMTP Connected (env)" : "SMTP Not Configured (Console Log Mode)"}
+            {emailMode === "smtp"
+              ? "SMTP Live (env)"
+              : emailMode === "test"
+              ? "Safe Test Mode (diverted to EMAIL_TEST_RECIPIENT)"
+              : "Log-Only Mode (no emails sent, PII redacted)"}
           </span>
         </div>
         <p className="text-xs text-slate-500">SMTP credentials remain strictly in server-side environment variables and are never shown in the browser.</p>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-slate-100 bg-slate-50 p-3">
+          <div>
+            <label className={labelCls}>Central Administrator Copy (all verticals)</label>
+            <input
+              type="email"
+              placeholder="admin@yourdomain.com (optional CC copy)"
+              className={inputCls}
+              value={settings.emailRouting.central || ""}
+              onChange={(e) => setSettings({ ...settings, emailRouting: { ...settings.emailRouting, central: e.target.value } })}
+            />
+          </div>
+          <div>
+            <label className={labelCls}>Default Fallback Recipient</label>
+            <input
+              type="email"
+              placeholder="Uses Contact Primary Email if blank"
+              className={inputCls}
+              value={settings.emailRouting.default || ""}
+              onChange={(e) => setSettings({ ...settings, emailRouting: { ...settings.emailRouting, default: e.target.value } })}
+            />
+          </div>
+        </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           {ENQUIRY_CATEGORIES.map((c) => (
             <div key={c.value}>

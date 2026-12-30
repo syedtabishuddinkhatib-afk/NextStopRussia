@@ -31,6 +31,13 @@ export async function POST(req: Request) {
   }
 
   const email = parsed.data.email.toLowerCase().trim();
+  const emailLimit = checkRateLimit(`login:email:${email}`, Math.max(maxAttempts, 15), 15 * 60 * 1000);
+  if (!emailLimit.allowed) {
+    return NextResponse.json(
+      { error: `Too many login attempts for this account. Please try again in ${emailLimit.retryAfterSeconds}s.` },
+      { status: 429 }
+    );
+  }
   const user = await prisma.user.findUnique({
     where: { email },
     include: { role: true },

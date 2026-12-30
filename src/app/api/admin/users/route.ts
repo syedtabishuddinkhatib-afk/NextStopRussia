@@ -88,11 +88,13 @@ export async function PATCH(req: Request) {
   if (errorResponse) return errorResponse;
 
   const b = await req.json().catch(() => null);
-  const id = String(b?.id || "");
-  if (!id) return NextResponse.json({ error: "User id required." }, { status: 400 });
+  if (!b || typeof b !== "object") {
+    return NextResponse.json({ error: "Invalid payload." }, { status: 400 });
+  }
 
   if (b?.type === "role_permissions") {
     const roleId = String(b.roleId || "");
+    if (!roleId) return NextResponse.json({ error: "roleId required." }, { status: 400 });
     const perms = Array.isArray(b.permissions) ? b.permissions.map(String) : [];
     const role = await prisma.role.update({
       where: { id: roleId },
@@ -108,15 +110,27 @@ export async function PATCH(req: Request) {
     return NextResponse.json({ role });
   }
 
+  const id = String(b?.id || "");
+  if (!id) return NextResponse.json({ error: "User id required." }, { status: 400 });
+
+  if (id === user.id && b?.isActive === false) {
+    return NextResponse.json({ error: "You cannot deactivate your own account." }, { status: 400 });
+  }
+
   const updated = await prisma.user.update({
     where: { id },
     data: {
-      ...(b?.name ? { name: String(b.name).trim() } : {}),
+      ...(b?.name ? { name: String(b.name).trim().slice(0, 120) } : {}),
       ...(b?.roleId ? { roleId: String(b.roleId) } : {}),
       ...(b?.isActive !== undefined ? { isActive: Boolean(b.isActive) } : {}),
     },
     select: { id: true, email: true, name: true, isActive: true, roleId: true },
   });
+
+  // Immediately revoke sessions on deactivation or role change
+  if (b?.isActive === false || b?.roleId) {
+    await prisma.session.deleteMany({ where: { userId: id } });
+  }
 
   await logActivity({
     userId: user.id,

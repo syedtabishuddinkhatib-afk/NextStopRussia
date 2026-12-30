@@ -88,7 +88,28 @@ else
   FAILED=1
 fi
 
-# 6. App HTTP response code & latency (via direct app IP or configured PROBE_URL)
+# 6. Backup freshness check (verifies recent manifest exists, no customer PII logged)
+BACKUP_DIR="${BACKUP_DIR:-./backups}"
+BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-36}"
+if [[ -d "$BACKUP_DIR" ]]; then
+  LATEST_MANIFEST="$(ls -1t "$BACKUP_DIR"/backup-*.sha256 2>/dev/null | head -n 1 || true)"
+  if [[ -z "$LATEST_MANIFEST" ]]; then
+    echo "Backup: NONE FOUND in ${BACKUP_DIR}"
+  else
+    MTIME="$(stat -c %Y "$LATEST_MANIFEST" 2>/dev/null || echo "0")"
+    NOW="$(date +%s)"
+    AGE_HRS=$(( (NOW - MTIME) / 3600 ))
+    echo "Backup: latest=$(basename "$LATEST_MANIFEST") age=${AGE_HRS}h (max=${BACKUP_MAX_AGE_HOURS}h)"
+    if [[ "$AGE_HRS" -gt "$BACKUP_MAX_AGE_HOURS" ]]; then
+      echo "  WARN: Latest backup is older than ${BACKUP_MAX_AGE_HOURS}h!"
+      FAILED=1
+    fi
+  fi
+else
+  echo "Backup: directory '${BACKUP_DIR}' not created yet"
+fi
+
+# 7. App HTTP response code & latency (via direct app IP or configured PROBE_URL)
 APP_CID="$(docker compose ps -q app 2>/dev/null || echo "")"
 if [[ -n "$APP_CID" ]]; then
   APP_IP="$(docker inspect -f '{{range.NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$APP_CID" 2>/dev/null | head -n 1 || echo "")"

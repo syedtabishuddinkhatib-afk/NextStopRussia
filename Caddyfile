@@ -1,5 +1,6 @@
 # Automatic HTTPS via Let's Encrypt when SITE_DOMAIN is a real domain (e.g., example.com).
 # For temporary IP/HTTP testing before DNS is pointed, set SITE_DOMAIN=:80 in .env.
+# NOTE: CI uses .github/Caddyfile.ci (tls internal) — completely separate from this file.
 {
 	email {$ACME_EMAIL}
 }
@@ -20,3 +21,9 @@
 
 	reverse_proxy app:3000
 }
+
+# Optional WWW -> apex redirect (uncomment ONLY once DNS A/CNAME records for both
+# yourdomain.com and www.yourdomain.com point to this server):
+# www.yourdomain.com {
+# 	redir https://yourdomain.com{uri} permanent
+# }

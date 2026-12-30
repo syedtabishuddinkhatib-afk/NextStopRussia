@@ -117,8 +117,10 @@ export const DEFAULT_SITE_SETTINGS: SiteSettingsData = {
   },
   emailRouting: {
     default: "",
+    central: "",
     education: "",
     tourism: "",
+    guide_assistance: "",
     workforce_employer: "",
     workforce_worker: "",
     pharma_consultancy: "",
