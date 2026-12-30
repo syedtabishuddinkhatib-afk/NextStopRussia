@@ -1,0 +1,48 @@
+name: Email Routing Validation
+
+# Manual trigger ONLY — NEVER sends emails, NEVER uses SMTP secrets, NO send_email input.
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: 'Branch, tag, or commit SHA to validate (defaults to main)'
+        required: true
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: email-routing-validation
+  cancel-in-progress: true
+
+jobs:
+  validate-routing:
+    name: Validate All 6 Verticals Email Routing (Captured, 0 Sent)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout selected ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies (no DB, no Docker, no secrets)
+        run: |
+          npm ci
+          npx prisma generate --schema=prisma/schema.postgresql.prisma
+
+      - name: TypeScript check
+        run: npx tsc --noEmit
+
+      - name: Run zero-outbound email routing validation suite
+        run: npx tsx .github/scripts/validate-email-routing.ts
