@@ -9,8 +9,10 @@ export default function SettingsAdminPage() {
   const [settings, setSettings] = useState<SiteSettingsData | null>(null);
   const [smtpConfigured, setSmtpConfigured] = useState(false);
   const [emailMode, setEmailMode] = useState<"smtp" | "test" | "log">("log");
+  const [testRecipientConfigured, setTestRecipientConfigured] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     fetch("/api/admin/settings")
@@ -19,21 +21,40 @@ export default function SettingsAdminPage() {
         setSettings(d.settings);
         setSmtpConfigured(Boolean(d.smtpConfigured));
         if (d.emailMode) setEmailMode(d.emailMode);
+        setTestRecipientConfigured(Boolean(d.testRecipientConfigured));
+      })
+      .catch(() => {
+        setErrorMsg("Unable to load settings. Please refresh the page and try again.");
       });
   }, []);
 
   async function save(e: React.FormEvent) {
     e.preventDefault();
-    if (!settings) return;
+    if (!settings || saving) return;
     setSaving(true);
     setSavedMsg(null);
-    const res = await fetch("/api/admin/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(settings),
-    });
-    setSaving(false);
-    if (res.ok) setSavedMsg("All settings saved and public website updated.");
+    setErrorMsg(null);
+    try {
+      const res = await fetch("/api/admin/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(settings),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        setErrorMsg(
+          data?.error ||
+            `Failed to save settings (HTTP ${res.status}). Your entered values were preserved.`
+        );
+        return;
+      }
+      if (data?.settings) setSettings(data.settings);
+      setSavedMsg("All settings saved and public website updated.");
+    } catch {
+      setErrorMsg("Network error while saving settings. Your entered values were preserved — please try again.");
+    } finally {
+      setSaving(false);
+    }
   }
 
   if (!settings) return <div className="p-8 text-sm text-slate-500">Loading settings...</div>;
@@ -42,20 +63,26 @@ export default function SettingsAdminPage() {
   const labelCls = "block text-xs font-semibold text-slate-700";
 
   return (
-    <form onSubmit={save} className="space-y-6">
+    <form onSubmit={save} noValidate className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Site Settings, Contact &amp; SEO</h1>
           <p className="text-sm text-slate-500">Configure contact details, vertical email routing, social links, canonical domain, SEO defaults, and privacy settings.</p>
         </div>
-        <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white">
+        <button type="submit" disabled={saving} className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-5 py-2.5 text-xs font-semibold text-white disabled:opacity-60 disabled:cursor-not-allowed">
           <Save className="h-4 w-4" /> {saving ? "Saving..." : "Save All Settings"}
         </button>
       </div>
 
       {savedMsg && (
-        <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
-          <CheckCircle2 className="h-4 w-4" /> {savedMsg}
+        <div role="status" className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
+          <CheckCircle2 className="h-4 w-4 shrink-0" /> {savedMsg}
+        </div>
+      )}
+
+      {errorMsg && (
+        <div role="alert" className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800">
+          <AlertTriangle className="h-4 w-4 shrink-0" /> {errorMsg}
         </div>
       )}
 
@@ -88,12 +115,21 @@ export default function SettingsAdminPage() {
           </span>
         </div>
         <p className="text-xs text-slate-500">SMTP credentials remain strictly in server-side environment variables and are never shown in the browser.</p>
+        {emailMode === "test" && !testRecipientConfigured && (
+          <div role="alert" className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" />
+            <div>
+              <strong>Test-mode recipient missing:</strong> Email delivery is currently in safe test mode, so notifications cannot be delivered until a test recipient is configured in the server environment. No customer emails will be sent.
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-xl border border-slate-100 bg-slate-50 p-3">
           <div>
-            <label className={labelCls}>Central Administrator Copy (all verticals)</label>
+            <label className={labelCls}>Central Administrator Copy</label>
+            <p className="text-[11px] text-slate-500 mt-0.5">Receives an additional copy of enquiries across all business categories (added to the deduplicated internal recipient list).</p>
             <input
               type="email"
-              placeholder="admin@yourdomain.com (optional CC copy)"
+              placeholder="Optional oversight email address"
               className={inputCls}
               value={settings.emailRouting.central || ""}
               onChange={(e) => setSettings({ ...settings, emailRouting: { ...settings.emailRouting, central: e.target.value } })}
@@ -101,6 +137,7 @@ export default function SettingsAdminPage() {
           </div>
           <div>
             <label className={labelCls}>Default Fallback Recipient</label>
+            <p className="text-[11px] text-slate-500 mt-0.5">Used when a business-specific route below is left blank (falls back further to Contact Primary Email).</p>
             <input
               type="email"
               placeholder="Uses Contact Primary Email if blank"

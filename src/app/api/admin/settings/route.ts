@@ -4,6 +4,7 @@ import { logActivity, requireApiAuth } from "@/lib/auth";
 import { PERMISSIONS } from "@/lib/permissions";
 import { getSiteSettings } from "@/lib/data";
 import { getEmailMode, isSmtpConfigured } from "@/lib/email";
+import { validateSettingsEmailFields } from "@/lib/email-validation";
 import { revalidatePublicSite } from "@/lib/revalidate";
 
 const ALLOWED_KEYS = new Set(["contact", "social", "footer", "seo", "emailRouting", "privacy"]);
@@ -30,19 +31,13 @@ export async function PUT(req: Request) {
     return NextResponse.json({ error: "Invalid settings payload." }, { status: 400 });
   }
 
-  // Validate non-empty emailRouting addresses before persisting
-  const rawRouting = (body as Record<string, unknown>).emailRouting;
-  if (rawRouting && typeof rawRouting === "object") {
-    const emailRe = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    for (const [k, v] of Object.entries(rawRouting as Record<string, unknown>)) {
-      const s = String(v ?? "").trim();
-      if (s && !s.includes("[placeholder]") && !emailRe.test(s)) {
-        return NextResponse.json(
-          { error: `Invalid email address in routing field "${k}".` },
-          { status: 400 }
-        );
-      }
-    }
+  // Unified strict email validation for all emailRouting fields and contact emails
+  const emailCheck = validateSettingsEmailFields(body as Record<string, unknown>);
+  if (!emailCheck.ok) {
+    return NextResponse.json(
+      { error: emailCheck.error, field: emailCheck.field },
+      { status: 400 }
+    );
   }
 
   for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
